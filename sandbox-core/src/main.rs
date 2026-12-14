@@ -52,7 +52,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -588,7 +588,7 @@ fn install_rlimits(session: &Session) -> Result<(), String> {
 
 /// Try to give an `online` session user-mode networking. Any failure is
 /// non-fatal: the session continues with loopback only and an explicit warning.
-fn maybe_start_network(session: &Session, supervisor: Pid) -> Option<network::Slirp> {
+fn maybe_start_network(session: &Session, target: network::Target) -> Option<network::Slirp> {
     if session.mode != "online" {
         return None;
     }
@@ -596,6 +596,17 @@ fn maybe_start_network(session: &Session, supervisor: Pid) -> Option<network::Sl
         eprintln!("{}", network::SLIRP_MISSING_WARNING);
         return None;
     };
+    // Pre-check the path slirp4netns will setns() through when given a PID, so a
+    // failure is attributed to the exact path and errno instead of a generic
+    // timeout. An already-open netns fd needs no path check.
+    if let network::Target::Pid(pid) = target {
+        let netns_path = format!("/proc/{pid}/ns/net");
+        if let Err(error) = File::open(&netns_path) {
+            eprintln!(
+                "burnbox-core: warning: cannot open {netns_path} ({error}); slirp4netns cannot enter the network namespace. PR_SET_DUMPABLE may not have taken effect."
+            );
+        }
+    }
     // slirp writes its readiness byte to fd 1 in the supervisor's netns. We
     // hand it the write end of a private pipe (as an extra inherited fd) and
     // wait for the byte on the read end, so the supervisor's own fd 1 stays
@@ -609,7 +620,7 @@ fn maybe_start_network(session: &Session, supervisor: Pid) -> Option<network::Sl
             return None;
         }
     };
-    match network::start(supervisor.as_raw(), &binary, ready_write.into_raw_fd()) {
+    match network::start(target, &binary, ready_write.into_raw_fd()) {
         Ok(mut slirp) => match slirp.wait_ready(ready_read.as_raw_fd()) {
             Ok(()) => {
                 eprintln!(
@@ -644,10 +655,14 @@ fn stop_network(slirp: &mut Option<network::Slirp>) {
 
 /// Clone the namespace supervisor with the requested flag set. Shared by the
 /// first attempt (with `CLONE_NEWNET`) and the degraded retry (without it).
+///
+/// `child_ack_write` is the supervisor's end of the dumpable-handshake pipe.
 fn clone_supervisor(
     session: &Session,
     child_read: nix::libc::c_int,
     child_write: nix::libc::c_int,
+    child_ack_write: nix::libc::c_int,
+    child_netns_sock: nix::libc::c_int,
     stack: &mut [u8],
     flags: CloneFlags,
 ) -> nix::Result<Pid> {
@@ -658,8 +673,60 @@ fn clone_supervisor(
                 // Only the namespace creator (the parent) may write the
                 // uid/gid mapping files. Wait for its signal before mounting.
                 nix::libc::close(child_write);
-                let ready = read_sync_byte(child_read) == Some(b'G');
+                let mut ready = false;
+                loop {
+                    match read_sync_byte(child_read) {
+                        // Maps are installed: become dumpable so the host-side
+                        // slirp4netns can setns via /proc/<pid>/ns/net, then
+                        // acknowledge. PR_SET_PTRACER_ANY also covers hosts with
+                        // yama ptrace_scope=1, where a sibling helper may not
+                        // otherwise pass the ptrace access check.
+                        Some(b'M') => {
+                            let _ = nix::libc::prctl(
+                                nix::libc::PR_SET_DUMPABLE,
+                                1usize,
+                                0usize,
+                                0usize,
+                                0usize,
+                            );
+                            let _ = nix::libc::prctl(
+                                PR_SET_PTRACER,
+                                PR_SET_PTRACER_ANY,
+                                0usize,
+                                0usize,
+                                0usize,
+                            );
+                            let ack = b"A";
+                            let _ = nix::libc::write(
+                                child_ack_write,
+                                ack.as_ptr().cast::<nix::libc::c_void>(),
+                                1,
+                            );
+                        }
+                        // Fallback: hand the parent our netns fd over
+                        // SCM_RIGHTS when /proc/<pid>/ns/net is not openable.
+                        Some(b'N') => match File::open("/proc/self/ns/net") {
+                            Ok(netns) => {
+                                if let Err(error) = send_fd(child_netns_sock, netns.as_raw_fd()) {
+                                    eprintln!(
+                                        "burnbox-core: warning: cannot send netns fd to parent: {error}"
+                                    );
+                                }
+                            }
+                            Err(error) => eprintln!(
+                                "burnbox-core: warning: cannot open /proc/self/ns/net: {error}"
+                            ),
+                        },
+                        Some(b'G') => {
+                            ready = true;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
                 nix::libc::close(child_read);
+                nix::libc::close(child_ack_write);
+                nix::libc::close(child_netns_sock);
                 let code = if ready {
                     run_sandbox(&child_session)
                 } else {
@@ -672,6 +739,144 @@ fn clone_supervisor(
             Some(nix::libc::SIGCHLD),
         )
     }
+}
+
+/// Tell the supervisor to set `PR_SET_DUMPABLE=1` and wait for its ack.
+///
+/// After a user namespace is created (and its uid/gid maps written) the
+/// process is non-dumpable, so `/proc/<pid>/ns/net` is only readable by a
+/// process with CAP_SYS_PTRACE in that namespace. slirp4netns runs outside the
+/// namespace and has neither, hence the dumpable handshake. Returns true only
+/// when the supervisor acknowledged.
+fn request_dumpable(sync_write: &OwnedFd, ack_read: &OwnedFd) -> bool {
+    if fd_write(sync_write, b"M").is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    loop {
+        // SAFETY: ack_read is a live pipe read end owned by the caller.
+        let count = unsafe {
+            nix::libc::read(ack_read.as_raw_fd(), byte.as_mut_ptr().cast(), 1)
+        };
+        if count == 1 {
+            return byte[0] == b'A';
+        }
+        if count == 0 {
+            return false;
+        }
+        if Errno::last() != Errno::EINTR {
+            return false;
+        }
+    }
+}
+
+/// prctl option to declare a ptracer exception (linux/prctl.h).
+const PR_SET_PTRACER: nix::libc::c_int = 0x5961_6d61;
+/// "Any process may trace me" value for PR_SET_PTRACER.
+const PR_SET_PTRACER_ANY: nix::libc::c_ulong = nix::libc::c_ulong::MAX;
+
+/// Create a connected, close-on-exec Unix datagram socketpair.
+fn unix_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as nix::libc::c_int; 2];
+    // SAFETY: fds points at storage for exactly two descriptors.
+    let result = unsafe {
+        nix::libc::socketpair(
+            nix::libc::AF_UNIX,
+            nix::libc::SOCK_DGRAM | nix::libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: socketpair returned two fresh descriptors we now own.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+/// Send `fd` to the peer of `socket` via SCM_RIGHTS with a one-byte payload.
+fn send_fd(socket: nix::libc::c_int, fd: nix::libc::c_int) -> io::Result<()> {
+    let mut payload = *b"N";
+    let mut iov = nix::libc::iovec {
+        iov_base: std::ptr::from_mut(&mut payload).cast(),
+        iov_len: 1,
+    };
+    // Space for one SCM_RIGHTS fd (CMSG_SPACE(sizeof(int)) <= 24 on Linux).
+    let mut control = [0u8; 32];
+    // SAFETY: standard sendmsg(2) with a hand-built cmsg; all pointers refer to
+    // live stack storage for the duration of the call.
+    unsafe {
+        let mut message: nix::libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = control.len();
+        let cmsg = nix::libc::CMSG_FIRSTHDR(&message);
+        (*cmsg).cmsg_level = nix::libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = nix::libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = nix::libc::CMSG_LEN(std::mem::size_of::<nix::libc::c_int>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            &fd,
+            nix::libc::CMSG_DATA(cmsg).cast::<nix::libc::c_int>(),
+            1,
+        );
+        if nix::libc::sendmsg(socket, &message, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Receive a single fd sent with [`send_fd`], waiting up to 5 seconds.
+///
+/// Returns `Ok(None)` on timeout or when no fd was attached. The received
+/// descriptor is deliberately not close-on-exec so slirp4netns can inherit it.
+fn recv_fd(socket: nix::libc::c_int) -> io::Result<Option<OwnedFd>> {
+    // SAFETY: `socket` is a live socket owned by the caller for this call.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(socket) };
+    let mut poll_fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+    match poll(&mut poll_fds, 5000u16) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(Errno::EINTR) => return Ok(None),
+        Err(error) => return Err(io::Error::from(error)),
+    }
+
+    let mut payload = [0u8; 1];
+    let mut iov = nix::libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
+    };
+    let mut control = [0u8; 32];
+    // SAFETY: standard recvmsg(2) into live stack buffers.
+    unsafe {
+        let mut message: nix::libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = control.len();
+        // No MSG_CMSG_CLOEXEC: the fd must survive into slirp4netns.
+        if nix::libc::recvmsg(socket, &mut message, 0) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let cmsg = nix::libc::CMSG_FIRSTHDR(&message);
+        if !cmsg.is_null()
+            && (*cmsg).cmsg_level == nix::libc::SOL_SOCKET
+            && (*cmsg).cmsg_type == nix::libc::SCM_RIGHTS
+        {
+            let mut fd: nix::libc::c_int = -1;
+            std::ptr::copy_nonoverlapping(
+                nix::libc::CMSG_DATA(cmsg).cast::<nix::libc::c_int>(),
+                &mut fd,
+                1,
+            );
+            if fd >= 0 {
+                // SAFETY: recvmsg installed a fresh descriptor we now own.
+                return Ok(Some(OwnedFd::from_raw_fd(fd)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn main() {
@@ -725,11 +930,34 @@ fn main() {
             process::exit(EXIT_SANDBOX);
         }
     };
+    // Ack pipe: the supervisor confirms it has become dumpable after the
+    // uid/gid maps are written, so slirp can setns via /proc/<pid>/ns/net.
+    let (ack_read, ack_write) = match pipe() {
+        Ok(fds) => fds,
+        Err(error) => {
+            eprintln!("burnbox-core: cannot create ack pipe: {error}");
+            let _ = zeroize_and_remove_workspace(&session.mount_point);
+            process::exit(EXIT_SANDBOX);
+        }
+    };
+    // Netns fd-passing fallback: if the parent cannot open
+    // /proc/<pid>/ns/net, it asks the supervisor to send its own netns fd over
+    // this socketpair (SCM_RIGHTS).
+    let (netns_child_sock, netns_parent_sock) = match unix_socketpair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("burnbox-core: cannot create netns socketpair: {error}");
+            let _ = zeroize_and_remove_workspace(&session.mount_point);
+            process::exit(EXIT_SANDBOX);
+        }
+    };
 
     // The clone copies the file descriptor table: pass raw descriptors so the
     // parent keeps ownership of its own ends of the pipe.
     let child_read = sync_read.as_raw_fd();
     let child_write = sync_write.as_raw_fd();
+    let child_ack_write = ack_write.as_raw_fd();
+    let child_netns_sock = netns_child_sock.as_raw_fd();
     let mut stack = vec![0u8; SUPERVISOR_STACK];
     let base_flags =
         CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID;
@@ -742,6 +970,8 @@ fn main() {
         &session,
         child_read,
         child_write,
+        child_ack_write,
+        child_netns_sock,
         &mut stack,
         network_flags,
     ) {
@@ -762,7 +992,15 @@ fn main() {
             eprintln!(
                 "burnbox-core: warning: CLONE_NEWNET unavailable ({error}); continuing without network isolation"
             );
-            match clone_supervisor(&session, child_read, child_write, &mut stack, base_flags) {
+            match clone_supervisor(
+                &session,
+                child_read,
+                child_write,
+                child_ack_write,
+                child_netns_sock,
+                &mut stack,
+                base_flags,
+            ) {
                 Ok(pid) => {
                     network_isolated = false;
                     pid
@@ -777,6 +1015,10 @@ fn main() {
             }
         }
     };
+    // The supervisor owns the inherited ack/netns ends now; the parent must
+    // not keep them open or its reads would never see EOF on failure.
+    drop(ack_write);
+    drop(netns_child_sock);
 
     // Report this parent's PID: it owns /dev/shm/burnbox-<pid> and is what
     // `burnbox kill` must signal. The supervisor's PID is internal.
@@ -787,12 +1029,64 @@ fn main() {
         eprintln!("burnbox-core: cannot write uid/gid maps for child namespace");
     }
 
+    // Ask the supervisor to become dumpable now that the maps are written.
+    // Without this, a host-side slirp4netns cannot open
+    // /proc/<pid>/ns/net (Permission denied) and cannot enter the netns.
+    let dumpable_ok = maps_ok && request_dumpable(&sync_write, &ack_read);
+    drop(ack_read);
+    if maps_ok && !dumpable_ok {
+        eprintln!(
+            "burnbox-core: warning: supervisor did not confirm PR_SET_DUMPABLE; slirp4netns may fail to enter the netns"
+        );
+    }
+
+    // If the parent still cannot open the netns path slirp4netns would use,
+    // fall back to receiving the netns fd over SCM_RIGHTS.
+    let netns_path = format!("/proc/{}/ns/net", child_pid.as_raw());
+    let netns_fd = if network_isolated && maps_ok {
+        match File::open(&netns_path) {
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!(
+                    "burnbox-core: warning: cannot open {netns_path} ({error}); requesting netns fd from supervisor over SCM_RIGHTS"
+                );
+                if fd_write(&sync_write, b"N").is_err() {
+                    eprintln!("burnbox-core: warning: cannot request netns fd from supervisor");
+                    None
+                } else {
+                    match recv_fd(netns_parent_sock.as_raw_fd()) {
+                        Ok(Some(fd)) => {
+                            eprintln!("burnbox-core: received netns fd from supervisor");
+                            Some(fd)
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "burnbox-core: warning: supervisor did not send a netns fd (timeout)"
+                            );
+                            None
+                        }
+                        Err(error) => {
+                            eprintln!("burnbox-core: warning: failed to receive netns fd: {error}");
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     // Attach slirp4netns to the supervisor's netns while the supervisor is
     // still parked on the sync pipe. Waiting for the ready byte here means the
     // target never sees a half-configured interface. Never do this when the
     // supervisor shares the host netns: that would create a tap on the host.
     let mut slirp = if network_isolated {
-        maybe_start_network(&session, child_pid)
+        let target = match &netns_fd {
+            Some(fd) => network::Target::NetnsFd(fd.as_raw_fd()),
+            None => network::Target::Pid(child_pid.as_raw()),
+        };
+        maybe_start_network(&session, target)
     } else {
         eprintln!(
             "burnbox-core: warning: no private network namespace; slirp4netns not started"
@@ -806,6 +1100,8 @@ fn main() {
     }
     drop(sync_write);
     drop(sync_read);
+    drop(netns_fd);
+    drop(netns_parent_sock);
 
     // Parent-owned wall-clock deadline. The supervisor is PID 1 in its PID
     // namespace, so SIGKILLing it terminates the whole session tree. The
@@ -1651,6 +1947,24 @@ fn zero_tree_inner(path: &Path, scratch: &mut [u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn netns_fd_passing_round_trips_over_socketpair() {
+        let (send_end, recv_end) = unix_socketpair().expect("socketpair");
+        let (pipe_read, pipe_write) = pipe().expect("pipe");
+
+        send_fd(send_end.as_raw_fd(), pipe_read.as_raw_fd()).expect("send fd");
+        let received = recv_fd(recv_end.as_raw_fd())
+            .expect("recvmsg")
+            .expect("received fd");
+
+        // The received descriptor must reference the same pipe inode.
+        let original = nix::sys::stat::fstat(&pipe_read).expect("fstat original");
+        let duplicate = nix::sys::stat::fstat(&received).expect("fstat received");
+        assert_eq!(original.st_ino, duplicate.st_ino);
+        assert_eq!(original.st_dev, duplicate.st_dev);
+        drop(pipe_write);
+    }
 
     #[test]
     fn mountinfo_propagation_fields_are_parsed() {

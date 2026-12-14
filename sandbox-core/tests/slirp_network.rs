@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -210,4 +211,56 @@ fn real_slirp_configures_tap_in_sandbox() {
     assert!(interfaces.contains("burnbox0"), "tap missing: {interfaces}");
     assert!(interfaces.contains("10.0.2.100"), "tap unconfigured: {interfaces}");
     let _ = fs::remove_dir_all(dir);
+}
+
+/// Regression: after uid/gid mapping the supervisor must be dumpable, else a
+/// host-side slirp4netns cannot open /proc/<pid>/ns/net (Permission denied) and
+/// cannot setns into the netns. We assert the path is openable from this
+/// host-side process while a session runs.
+#[test]
+fn supervisor_netns_is_accessible_to_host_side_helper() {
+    let mut child = base_command()
+        .args(["--mode", "online", "--ram-mb", "16", "--target", "/bin/sleep", "--", "5"])
+        .spawn()
+        .expect("spawn burnbox-core");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let started = lines.next().expect("started line").expect("read started");
+    let parent_pid = serde_json::from_str::<Value>(&started).expect("started JSON")["pid"]
+        .as_i64()
+        .expect("pid");
+
+    // The netns belongs to the supervisor, a child of the reported parent.
+    let supervisor_pid = fs::read_dir(format!("/proc/{parent_pid}/task"))
+        .ok()
+        .and_then(|entries| {
+            entries.flatten().find_map(|task| {
+                fs::read_to_string(task.path().join("children"))
+                    .ok()
+                    .and_then(|c| c.split_whitespace().next().and_then(|p| p.parse::<i32>().ok()))
+            })
+        });
+
+    let mut accessible = false;
+    if let Some(supervisor) = supervisor_pid {
+        for _ in 0..100 {
+            if fs::File::open(format!("/proc/{supervisor}/ns/net")).is_ok() {
+                accessible = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    let _ = child.wait();
+
+    assert!(
+        accessible,
+        "host-side helper cannot open the supervisor's /proc/<pid>/ns/net; slirp4netns would fail to setns"
+    );
 }

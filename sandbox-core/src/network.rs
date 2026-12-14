@@ -1,15 +1,22 @@
 //! Rootless user-space networking for `online` sessions.
 //!
 //! When `slirp4netns` is available it is launched from the host side against
-//! the supervisor's network namespace (addressed by the supervisor's host
-//! PID). It creates and configures a TAP device (`burnbox0`, 10.0.2.100/24)
-//! inside that namespace, so the target gets user-mode TCP/IP without needing
-//! a veth pair, a bridge, or any host privileges.
+//! the supervisor's network namespace. It creates and configures a TAP device
+//! (`burnbox0`, 10.0.2.100/24) inside that namespace, so the target gets
+//! user-mode TCP/IP without needing a veth pair, a bridge, or host privileges.
 //!
-//! Readiness is synchronized through `--ready-fd=1`: slirp4netns writes one
-//! byte to its stdout once the interface is up, and the parent waits for that
-//! byte before releasing the supervisor to exec the target. This guarantees
-//! the target never observes a half-configured network namespace.
+//! Entering the namespace: slirp4netns resolves the target via
+//! `/proc/<pid>/ns/net`, which is only readable when the supervisor is
+//! dumpable (it is made so with `PR_SET_DUMPABLE` after its uid/gid maps are
+//! written). slirp4netns 1.3.x also accepts `PID|PATH|FD` with
+//! `--netns-type=path`; a namespace fd obtained over `SCM_RIGHTS` could be
+//! addressed as `/proc/self/fd/<n>` if path-based entry ever fails. The
+//! dumpable handshake is preferred because it needs no fd passing.
+//!
+//! Readiness is synchronized through an inherited `--ready-fd`: slirp4netns
+//! writes one byte to it once the interface is up, and the parent waits for
+//! that byte before releasing the supervisor to exec the target. This
+//! guarantees the target never observes a half-configured namespace.
 //!
 //! If the binary is missing (or fails to start), online sessions keep the
 //! previous loopback-only behavior and emit an explicit stderr warning.
@@ -35,6 +42,15 @@ pub const TAP_NAME: &str = "burnbox0";
 
 /// Optional override for packagers and tests that install slirp4netns off PATH.
 pub const SLIRP_OVERRIDE_ENV: &str = "BURNBOX_SLIRP4NETNS";
+
+/// How slirp4netns is told which network namespace to enter.
+pub enum Target {
+    /// Enter the netns of this host PID via /proc/<pid>/ns/net.
+    Pid(i32),
+    /// Enter a netns addressed by an inherited file descriptor (passed to
+    /// slirp via `/proc/self/fd/<n>` with `--netns-type=path`).
+    NetnsFd(RawFd),
+}
 
 /// Maximum time to wait for slirp4netns to finish configuring the tap device.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -111,7 +127,15 @@ impl Slirp {
             let count = unsafe { libc::read(ready_fd, byte.as_mut_ptr().cast(), 1) };
             match count {
                 0 => {
-                    return Err("slirp4netns closed ready fd before configuring the tap".to_string());
+                    // The write end closed: slirp exited. Surface why.
+                    let exit = match self.child.try_wait() {
+                        Ok(Some(status)) => format!("slirp4netns exited ({status})"),
+                        Ok(None) => "slirp4netns closed the ready fd while still running".to_string(),
+                        Err(error) => format!("slirp4netns wait failed: {error}"),
+                    };
+                    return Err(format!(
+                        "{exit}; it could not enter the network namespace (check /proc/<pid>/ns/net access, see its stderr above)"
+                    ));
                 }
                 1 => return Ok(()),
                 _ if Errno::last() == Errno::EINTR => continue,
@@ -128,19 +152,30 @@ impl Drop for Slirp {
     }
 }
 
-/// Spawn slirp4netns against the network namespace of `target_pid`.
+/// Spawn slirp4netns against the target network namespace.
 ///
 /// `--configure` brings `burnbox0` up with 10.0.2.100/24 and the default
 /// slirp gateway/DNS; `--ready-fd` points at the inherited write end of the
-/// parent's readiness pipe so the parent can synchronize before exec.
-pub fn start(target_pid: i32, binary: &Path, ready_fd: RawFd) -> Result<Slirp, String> {
-    let child = Command::new(binary)
-        .args([
-            "--configure",
-            &format!("--ready-fd={ready_fd}"),
-            &target_pid.to_string(),
-            TAP_NAME,
-        ])
+/// parent's readiness pipe so the parent can synchronize before exec. A
+/// [`Target::NetnsFd`] is addressed as `/proc/self/fd/<n>` with
+/// `--netns-type=path`, so the fd must not be close-on-exec.
+pub fn start(target: Target, binary: &Path, ready_fd: RawFd) -> Result<Slirp, String> {
+    let mut command = Command::new(binary);
+    command
+        .arg("--configure")
+        .arg(format!("--ready-fd={ready_fd}"));
+    match target {
+        Target::Pid(pid) => {
+            command.arg(pid.to_string());
+        }
+        Target::NetnsFd(fd) => {
+            command
+                .arg("--netns-type=path")
+                .arg(format!("/proc/self/fd/{fd}"));
+        }
+    }
+    command.arg(TAP_NAME);
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
