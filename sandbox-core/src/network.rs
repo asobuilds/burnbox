@@ -17,11 +17,11 @@
 //! would reject the external interface.
 
 use nix::errno::Errno;
+use nix::libc;
 use nix::poll::{poll, PollFd, PollFlags};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read};
-use std::os::fd::AsFd;
+use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -82,13 +82,10 @@ pub struct Slirp {
 }
 
 impl Slirp {
-    /// Wait for the single readiness byte on slirp4netns's stdout.
-    pub fn wait_ready(&mut self) -> Result<(), String> {
-        let stdout = self
-            .child
-            .stdout
-            .as_mut()
-            .ok_or("slirp4netns stdout was not piped")?;
+    /// Wait for the single readiness byte on the parent-held read end of the
+    /// readiness pipe. slirp4netns writes to `--ready-fd`, which the caller
+    /// points at the write end of this pipe.
+    pub fn wait_ready(&mut self, ready_fd: RawFd) -> Result<(), String> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -102,7 +99,7 @@ impl Slirp {
                 .min(100)
                 .try_into()
                 .expect("poll slice fits in u16");
-            let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+            let mut fds = [PollFd::new(unsafe { BorrowedFd::borrow_raw(ready_fd) }, PollFlags::POLLIN)];
             match poll(&mut fds, timeout_ms) {
                 Ok(0) => continue,
                 Ok(_) => {}
@@ -110,13 +107,15 @@ impl Slirp {
                 Err(error) => return Err(format!("poll ready fd: {error}")),
             }
             let mut byte = [0u8; 1];
-            match stdout.read(&mut byte) {
-                Ok(0) => {
+            // SAFETY: ready_fd is the live read end owned by the caller.
+            let count = unsafe { libc::read(ready_fd, byte.as_mut_ptr().cast(), 1) };
+            match count {
+                0 => {
                     return Err("slirp4netns closed ready fd before configuring the tap".to_string());
                 }
-                Ok(_) => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(format!("read ready fd: {error}")),
+                1 => return Ok(()),
+                _ if Errno::last() == Errno::EINTR => continue,
+                _ => return Err(format!("read ready fd: {}", Errno::last())),
             }
         }
     }
@@ -132,16 +131,17 @@ impl Drop for Slirp {
 /// Spawn slirp4netns against the network namespace of `target_pid`.
 ///
 /// `--configure` brings `burnbox0` up with 10.0.2.100/24 and the default
-/// slirp gateway/DNS; `--ready-fd=1` lets the parent synchronize before exec.
-pub fn start(target_pid: i32, binary: &Path) -> Result<Slirp, String> {
+/// slirp gateway/DNS; `--ready-fd` points at the inherited write end of the
+/// parent's readiness pipe so the parent can synchronize before exec.
+pub fn start(target_pid: i32, binary: &Path, ready_fd: RawFd) -> Result<Slirp, String> {
     let child = Command::new(binary)
         .args([
             "--configure",
-            "--ready-fd=1",
+            &format!("--ready-fd={ready_fd}"),
             &target_pid.to_string(),
             TAP_NAME,
         ])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|error| format!("spawn {}: {error}", binary.display()))?;

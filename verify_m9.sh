@@ -5,9 +5,9 @@ pass=0; fail=0
 ok(){ echo "  ✅ $1"; pass=$((pass+1)); }
 no(){ echo "  ❌ $1"; fail=$((fail+1)); }
 
-echo "== [1] Version is 1.0.0 =="
+echo "== [1] Version is 1.0.2 =="
 out="$(./bin/burnbox --version 2>&1)"
-echo "$out" | grep -q '1.0.0' && ok "version 1.0.0" || no "version mismatch: $out"
+echo "$out" | grep -q '1.0.2' && ok "version 1.0.2" || no "version mismatch: $out"
 
 echo "== [2] Doctor checks slirp4netns readiness =="
 ./bin/burnbox doctor >/tmp/bb9_doc.log 2>&1

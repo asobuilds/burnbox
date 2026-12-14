@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -58,5 +59,24 @@ func TestParseSessionID(t *testing.T) {
 	// Never allow signaling ourselves.
 	if _, err := parseSessionID("1234", 1234); err == nil {
 		t.Error("parseSessionID accepted the current PID")
+	}
+}
+
+func TestIsBurnboxCoreRejectsNonCorePIDs(t *testing.T) {
+	// The current process is a Go test binary, not burnbox-core: the PID-reuse
+	// guard must refuse to signal it.
+	if isBurnboxCore(os.Getpid()) {
+		t.Error("isBurnboxCore accepted the test binary's own PID")
+	}
+	// A PID that does not exist has no /proc/<pid>/exe.
+	if isBurnboxCore(1 << 30) {
+		t.Error("isBurnboxCore accepted a nonexistent PID")
+	}
+}
+
+func TestHandleKillRefusesUnknownSession(t *testing.T) {
+	// No workspace exists for this PID, so kill must refuse without signalling.
+	if err := handleKill([]string{strconv.Itoa(os.Getpid() + 999999)}); err == nil {
+		t.Error("handleKill accepted a session with no workspace")
 	}
 }

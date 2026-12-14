@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 
 	"burnbox/internal/cli"
@@ -93,20 +95,45 @@ func main() {
 		os.Exit(exitCode)
 	}
 
-	// Setup signal handling for clean teardown
+	// Setup signal handling for clean teardown. Forward SIGINT/SIGTERM to the
+	// running burnbox-core so it performs its signal-safe scrub and emits the
+	// wiped line; do NOT exit here, because that would orphan the sandbox and
+	// leave /dev/shm/burnbox-<pid> behind. handleOpen returns once the core has
+	// exited, and the code below then reports an interrupted status.
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	// In a more complex app, we'd pass this channel down or use a context
-	// For now, the CLI package will handle its own lifecycle, but we listen here too.
+	var interrupted atomic.Int32
 	go func() {
-		<-sigChan
-		// Handled by child process mostly, but ensure we exit
-		os.Exit(0)
+		for sig := range sigChan {
+			if cli.ForwardSignal(sig) {
+				if sig == syscall.SIGTERM {
+					interrupted.Store(143)
+				} else {
+					interrupted.Store(130)
+				}
+			} else {
+				// Nothing running to forward to: report the conventional code.
+				if sig == syscall.SIGTERM {
+					os.Exit(143)
+				}
+				os.Exit(130)
+			}
+		}
 	}()
 
-	if err := cli.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+	err := cli.Execute()
+	if err == nil {
+		return
 	}
+	fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+	// Preserve the sandbox exit code (1 runtime, 2 namespace, 3 seccomp), but
+	// report the interrupted code when a signal caused the teardown.
+	if code := interrupted.Load(); code != 0 {
+		os.Exit(int(code))
+	}
+	var coded interface{ ExitCode() int }
+	if errors.As(err, &coded) && coded.ExitCode() != 0 {
+		os.Exit(coded.ExitCode())
+	}
+	os.Exit(1)
 }

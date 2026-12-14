@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"burnbox/internal/config"
@@ -20,6 +21,46 @@ type statusLine struct {
 	Status  string `json:"status"`
 	PID     int    `json:"pid"`
 	MountPt string `json:"mount_point"`
+}
+
+// exitError carries a burnbox-core exit code through the normal error return
+// so the process can exit with the AGREEMENT.md code (0/1/2/3).
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e exitError) Error() string { return e.msg }
+func (e exitError) ExitCode() int { return e.code }
+
+// runningCore holds the active burnbox-core process, if any, so an interrupt
+// can be forwarded to it. The core performs the signal-safe scrub itself.
+var runningCore atomic.Pointer[os.Process]
+
+// ForwardSignal relays sig to the running burnbox-core (if any) so it can
+// scrub and emit the wiped line. Returns true if a process was signalled.
+func ForwardSignal(sig os.Signal) bool {
+	proc := runningCore.Load()
+	if proc == nil {
+		return false
+	}
+	_ = proc.Signal(sig)
+	return true
+}
+
+// replaceEnv returns env with every existing key=value for key removed and a
+// single key=value appended. libc getenv() returns the first match, so an
+// appended duplicate would shadow the intended value.
+func replaceEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+value)
 }
 
 // Execute runs the burnbox CLI.
@@ -101,42 +142,12 @@ func handleOpen(args []string) error {
 
 	// Build burnbox-core command arguments per Amendment v1.1:
 	// --target must be an executable path. Viewers/URLs are passed as args after --.
-	// Correct order: --mode --ram-mb --target <exe> -- [args...]
-	var cmdArgs []string
-
-	// Add mode and ram FIRST (before --target)
-	cmdArgs = append(cmdArgs, "--mode", mode, "--ram-mb", strconv.Itoa(ram))
-
-	isURL := strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")
-
-	if isURL {
-		// URL: wrap in a viewer executable found via exec.LookPath
-		viewer := findViewer()
-		if viewer == "" {
-			return fmt.Errorf("no suitable viewer found (firefox/chromium/xdg-open)")
-		}
-		// Shape: --target <viewer> -- --no-remote <url> [--screenshot <path>]
-		cmdArgs = append(cmdArgs, "--target", viewer, "--", "--no-remote", target)
-		if screenshotPath != "" {
-			cmdArgs = append(cmdArgs, "--screenshot", screenshotPath)
-		}
-	} else {
-		// Local file path: use --copy-in to stage the file into the workspace
-		if len(copyInPaths) > 0 {
-			// Pass --copy-in flags; burnbox-core will copy them into the workspace
-			// burnbox-core copies each host_path into the workspace root (basename preserved, mode 0600)
-			cmdArgs = append(cmdArgs, "--copy-in")
-			for _, cp := range copyInPaths {
-				cmdArgs = append(cmdArgs, cp)
-			}
-		}
-
-		// Determine the target executable and its arguments
-		// Shape: --target xdg-open -- <basename-of-copied-in-file> [--screenshot <path>]
-		cmdArgs = append(cmdArgs, "--target", "xdg-open", "--", filepath.Base(target))
-		if screenshotPath != "" {
-			cmdArgs = append(cmdArgs, "--screenshot", screenshotPath)
-		}
+	// Correct order: --mode --ram-mb [--copy-in <p> ...] --target <exe> -- [args...]
+	//
+	// buildCoreArgs is pure (no filesystem/env access) so it can be unit tested.
+	cmdArgs, err := buildCoreArgs(target, mode, ram, copyInPaths, screenshotPath, findViewer)
+	if err != nil {
+		return err
 	}
 
 	// Find burnbox-core binary using robust lookup:
@@ -148,7 +159,9 @@ func handleOpen(args []string) error {
 	// Set up display (Xephyr probe or host DISPLAY)
 	display := setupXephyrDisplay()
 	coreCmd := exec.Command(corePath, cmdArgs...)
-	coreCmd.Env = append(os.Environ(), "DISPLAY="+display)
+	// Replace, never append: a duplicate DISPLAY makes getenv() return the
+	// host value and silently defeats the Xephyr display isolation.
+	coreCmd.Env = replaceEnv(os.Environ(), "DISPLAY", display)
 
 	// Pass burnbox-core's stdout through to the terminal so the AGREEMENT.md
 	// JSON contract (the "started" and "wiped" lines) stays visible to the
@@ -158,11 +171,31 @@ func handleOpen(args []string) error {
 	var buf bytes.Buffer
 	coreCmd.Stdout = io.MultiWriter(os.Stdout, &buf)
 	coreCmd.Stderr = os.Stderr
-	err := coreCmd.Run()
+	if err := coreCmd.Start(); err != nil {
+		return err
+	}
+	// Expose the running core so a signal can be forwarded to it (the core owns
+	// the safe scrub) instead of orphaning it.
+	runningCore.Store(coreCmd.Process)
+	runErr := coreCmd.Wait()
+	runningCore.Store(nil)
 	output := buf.String()
 
-	if err != nil && output == "" {
-		return fmt.Errorf("burnbox-core exited")
+	if exitErr, ok := runErr.(*exec.ExitError); ok {
+		// The core printed a started line but then failed (setup, runtime or
+		// seccomp). Map its exit status onto the AGREEMENT contract instead of
+		// pretending success. 0 stays clean, 2/3 pass through, else runtime(1).
+		code := exitErr.ExitCode()
+		switch code {
+		case 0:
+			return nil
+		case 2, 3:
+			return exitError{code: code, msg: fmt.Sprintf("burnbox-core exited with status %d", code)}
+		default:
+			return exitError{code: 1, msg: fmt.Sprintf("burnbox-core exited with status %d", code)}
+		}
+	} else if runErr != nil {
+		return runErr
 	}
 
 	// Parse the 2-line JSON status output from burnbox-core
@@ -204,6 +237,71 @@ func handleOpen(args []string) error {
 	}
 
 	return nil
+}
+
+// buildCoreArgs assembles the burnbox-core argument vector.
+//
+//   - URLs are wrapped in a resolved viewer executable (never passed raw).
+//   - Local files are staged with --copy-in automatically (the target need not
+//     be repeated by the user) and opened through the same viewer resolution.
+//
+// `viewer` is injectable so the argument construction is unit-testable without
+// touching the host. It returns the executable path (or "" when none exists).
+func buildCoreArgs(
+	target, mode string,
+	ram int,
+	copyInPaths []string,
+	screenshotPath string,
+	viewer func() string,
+) ([]string, error) {
+	cmdArgs := []string{"--mode", mode, "--ram-mb", strconv.Itoa(ram)}
+
+	isURL := strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")
+	if isURL {
+		exe := viewer()
+		if exe == "" {
+			return nil, fmt.Errorf("no suitable viewer found (firefox/chromium/xdg-open)")
+		}
+		cmdArgs = append(cmdArgs, "--target", exe, "--", "--no-remote", target)
+		if screenshotPath != "" {
+			cmdArgs = append(cmdArgs, "--screenshot", screenshotPath)
+		}
+		return cmdArgs, nil
+	}
+
+	// Local file: ensure the target itself is staged. A caller-supplied
+	// --copy-in with the same basename already covers it; otherwise add it.
+	basename := filepath.Base(target)
+	staged := copyInPaths
+	if !containsBasename(staged, basename) {
+		staged = append(append([]string{}, staged...), target)
+	}
+	// Each path needs its own flag: burnbox-core uses ArgAction::Append, which
+	// consumes exactly one value per flag occurrence.
+	for _, path := range staged {
+		cmdArgs = append(cmdArgs, "--copy-in", path)
+	}
+
+	exe := viewer()
+	if exe == "" {
+		// No viewer binary: still let the core run, but surface the problem.
+		return nil, fmt.Errorf("no suitable viewer found (firefox/chromium/xdg-open)")
+	}
+	cmdArgs = append(cmdArgs, "--target", exe, "--", basename)
+	if screenshotPath != "" {
+		cmdArgs = append(cmdArgs, "--screenshot", screenshotPath)
+	}
+	return cmdArgs, nil
+}
+
+// containsBasename reports whether any path in paths has the given basename.
+func containsBasename(paths []string, basename string) bool {
+	for _, path := range paths {
+		if filepath.Base(path) == basename {
+			return true
+		}
+	}
+	return false
 }
 
 // findViewer attempts to locate a suitable graphical viewer via exec.LookPath.
@@ -259,26 +357,23 @@ func findViewer() string {
 	return ""
 }
 
-// isNativeELF returns true if the file at path exists and is a real ELF binary
-// (not a shell script wrapper like a snap shim).
+// isNativeELF returns true if the file at path is a real ELF binary (not a
+// shell script wrapper like a snap shim). Only the first few header bytes are
+// read, never the whole (potentially large) executable.
 func isNativeELF(path string) bool {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	if len(data) < 4 {
-		return false
-	}
-	// ELF magic: \x7fELF
-	if data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' {
+	defer file.Close()
+	header := make([]byte, 16)
+	n, _ := io.ReadFull(file, header)
+	header = header[:n]
+	if len(header) >= 4 && header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F' {
 		return true
 	}
-	// Also reject obvious shell-script wrappers (snap shims start with #!)
-	if len(data) >= 2 && data[0] == '#' && data[1] == '!' {
-		return false
-	}
-	// Reject snap-confine wrapper scripts
-	if len(data) >= 16 && strings.Contains(string(data[:16]), "snap-confine") {
+	// Shell-script wrappers (snap shims) start with #! and are never native.
+	if len(header) >= 2 && header[0] == '#' && header[1] == '!' {
 		return false
 	}
 	return false
@@ -357,22 +452,15 @@ type DoctorCheckFunc func() doctorCheckResult
 func defaultDoctorCheckFunc() doctorCheckResult {
 	results := []doctorCheckResult{}
 
-	// Check 1: AppArmor unprivileged_userns behavior
-	// On hosts with AppArmor's unprivileged_userns profile, mount(2) inside namespaces is denied,
-	// which is expected - the fallback to /dev/shm (kernel tmpfs) is the correct behavior.
-	cmd1 := exec.Command("sh", "-c", "mount -t tmpfs tmpfs /tmp/test_shm 2>&1 || true")
-	_ = cmd1.Run()
-	// Clean up
-	exec.Command("sh", "-c", "umount -f /tmp/test_shm 2>/dev/null || true; rm -rf /tmp/test_shm").Run()
-	// On this host, EACCES from tmpfs mount is expected; the important thing is
-	// whether /dev/shm is available as fallback. Check that /dev/shm exists and is a directory.
-	info, err2 := os.Stat("/dev/shm")
-	apparmorOK := err2 == nil && info.IsDir()
-
+	// Check 1: unprivileged user namespace + tmpfs mount capability.
+	// Probe with a throwaway mktemp directory (never /tmp/test_shm, which could
+	// clobber a real path). If the mount is denied the /dev/shm fallback keeps
+	// the workspace RAM-only; if it succeeds we clean up immediately.
+	usernsOK, apparmorOK, apparmorDetail := probeUsernsMount()
 	results = append(results, doctorCheckResult{
 		Name:    "AppArmor unprivileged_userns",
-		Passed:  apparmorOK,
-		Details: "tmpfs mount denied by host policy; /dev/shm fallback enabled",
+		Passed:  usernsOK && apparmorOK,
+		Details: apparmorDetail,
 	})
 
 	// Check 2: CLONE_NEWNET permitted
@@ -508,19 +596,31 @@ func handleDoctor(args []string) error {
 	return nil
 }
 
-// CheckAppArmorBehavior checks if AppArmor is blocking tmpfs mounts in unprivileged user namespaces.
-// On hosts with AppArmor's unprivileged_userns profile, mount(2) inside namespaces is denied,
-// which is expected - the fallback to /dev/shm (kernel tmpfs) is the correct behavior.
-func checkAppArmorBehavior() bool {
-	// Test if tmpfs mount fails with EACCES (expected on AppArmor-confined systems)
-	cmd := exec.Command("sh", "-c", "mount -t tmpfs tmpfs /tmp/test_shm 2>&1 || true")
-	_ = cmd.Run()
-	// Clean up
-	exec.Command("sh", "-c", "umount -f /tmp/test_shm 2>/dev/null || true; rm -rf /tmp/test_shm").Run()
-	// On this host, EACCES from tmpfs mount is expected; the important thing is
-	// whether /dev/shm is available as fallback. Check that /dev/shm exists and is a directory.
-	info, err := os.Stat("/dev/shm")
-	return err == nil && info.IsDir()
+// probeUsernsMount tests whether unprivileged user namespaces work and whether
+// a tmpfs mount inside one is permitted. It uses a throwaway mktemp directory.
+// Returns (usernsOK, tmpfsMountOK, humanDetail). tmpfsMountOK == false is NOT a
+// failure: the /dev/shm fallback keeps the workspace RAM-only.
+func probeUsernsMount() (bool, bool, string) {
+	// Can we create a user namespace at all?
+	if err := exec.Command("unshare", "-U", "true").Run(); err != nil {
+		return false, false, "cannot create unprivileged user namespace (unshare -U failed); sandboxing unavailable"
+	}
+	dir, err := os.MkdirTemp("", "burnbox-doctor-")
+	if err != nil {
+		return true, false, "user namespace OK; could not create probe directory, assuming /dev/shm fallback"
+	}
+	defer os.RemoveAll(dir)
+	// Attempt a tmpfs mount inside a fresh userns+mountns.
+	mountErr := exec.Command("unshare", "-Um", "--", "mount", "-t", "tmpfs", "tmpfs", dir).Run()
+	if mountErr != nil {
+		if info, statErr := os.Stat("/dev/shm"); statErr == nil && info.IsDir() {
+			return true, true, "tmpfs mount denied by host policy (likely AppArmor unprivileged_userns); /dev/shm fallback enabled"
+		}
+		return true, false, "tmpfs mount denied AND /dev/shm unavailable; workspace cannot be created"
+	}
+	// Mount succeeded: clean it up.
+	_ = exec.Command("unshare", "-Um", "--", "umount", "-l", dir).Run()
+	return true, true, "unprivileged userns + tmpfs mount permitted"
 }
 
 // checkCLONENETPermitted checks if CLONE_NEWNET is permitted via unshare.
@@ -537,10 +637,33 @@ func checkCLONENETPermitted() bool {
 	return len(output) == 0 || !strings.Contains(string(output), "cannot enable network")
 }
 
-// checkXephyrPresent checks if Xephyr binary exists.
+// checkXephyrPresent reports whether Xephyr is present AND runnable: it passes
+// --help through a short timeout so a broken or non-executable binary is caught,
+// not just a missing file.
 func checkXephyrPresent() bool {
-	_, err := os.Stat("/usr/bin/Xephyr")
-	return err == nil
+	path, err := exec.LookPath("Xephyr")
+	if err != nil {
+		if _, statErr := os.Stat("/usr/bin/Xephyr"); statErr != nil {
+			return false
+		}
+		path = "/usr/bin/Xephyr"
+	}
+	cmd := exec.Command(path, "-help")
+	done := make(chan error, 1)
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+		// Xephyr -help exits non-zero on some versions; reaching here means the
+		// binary executed, which is what we want to verify.
+		return true
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		return false
+	}
 }
 
 // checkSeccompAvailable checks if seccomp-bpf is available.
@@ -577,20 +700,27 @@ func checkDevSHMWritable() bool {
 // resolveCorePath locates burnbox-core using a robust lookup order:
 // 1. exec.LookPath("burnbox-core") on PATH
 // 2. ~/.local/bin/burnbox-core (install.sh target)
-// 3. ./bin/burnbox-core (build output target)
+// 3. <dir of this executable>/../bin/burnbox-core, then ./bin/burnbox-core
+//
+// It returns the first existing candidate so invocation from outside the repo
+// root does not silently fall back to a relative path that cannot resolve.
 func resolveCorePath() string {
-	// 1. Check PATH
 	if path, err := exec.LookPath("burnbox-core"); err == nil {
 		return path
 	}
-	// 2. Check ~/.local/bin/burnbox-core
 	if home, err := os.UserHomeDir(); err == nil {
 		localPath := filepath.Join(home, ".local", "bin", "burnbox-core")
 		if _, err := os.Stat(localPath); err == nil {
 			return localPath
 		}
 	}
-	// 3. Fallback to ./bin/burnbox-core
+	// Relative to the running binary: .../bin/burnbox -> .../bin/burnbox-core.
+	if exe, err := os.Executable(); err == nil {
+		sibling := filepath.Join(filepath.Dir(exe), "burnbox-core")
+		if _, err := os.Stat(sibling); err == nil {
+			return sibling
+		}
+	}
 	return "./bin/burnbox-core"
 }
 

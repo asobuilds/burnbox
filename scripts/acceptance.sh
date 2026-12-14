@@ -13,7 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-BURNBOX_VERSION="1.0.0"
+BURNBOX_VERSION="1.0.2"
 
 FAILURES=0
 TOTAL_TESTS=0
@@ -24,11 +24,14 @@ echo "BurnBox Acceptance Test v${BURNBOX_VERSION}"
 echo "========================================="
 echo ""
 
-# --- Pre-flight: clean up any prior /dev/shm leftovers ---
-echo "=== Pre-flight: cleaning up /dev/shm/burnbox-* leftovers ==="
-rm -rf /dev/shm/burnbox-* 2>/dev/null || true
-SHM_BEFORE_ALL=$(ls -d /dev/shm/burnbox-* 2>/dev/null | wc -l || true)
-echo "Found $SHM_BEFORE_ALL leftover burnbox-* directories in /dev/shm (should be 0)"
+# --- Pre-flight: snapshot existing /dev/shm workspaces as a baseline ---
+# Never delete other sessions' workspaces: concurrent agents/users may be
+# running. Each test asserts against this baseline instead.
+echo "=== Pre-flight: recording /dev/shm/burnbox-* baseline ==="
+BASELINE_LIST=$(mktemp)
+ls -d /dev/shm/burnbox-* 2>/dev/null > "$BASELINE_LIST" || true
+SHM_BEFORE_ALL=$(wc -l < "$BASELINE_LIST" || true)
+echo "Baseline: $SHM_BEFORE_ALL pre-existing burnbox-* entries in /dev/shm (left untouched)"
 echo ""
 
 # --- Verify binary exists ---
@@ -236,7 +239,16 @@ echo ""
 
 # --- Cleanup ---
 rm -f "$DUMMY_FILE" "$HTML_FILE" "$SECRET_FILE" "$SCREENSHOT"
-rm -rf /dev/shm/burnbox-* 2>/dev/null || true
+# Remove only workspaces this run created (those absent from the baseline).
+CURRENT_LIST=$(mktemp)
+ls -d /dev/shm/burnbox-* 2>/dev/null > "$CURRENT_LIST" || true
+while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    if ! grep -qxF "$entry" "$BASELINE_LIST"; then
+        rm -rf "$entry" 2>/dev/null || true
+    fi
+done < "$CURRENT_LIST"
+rm -f "$BASELINE_LIST" "$CURRENT_LIST"
 
 # --- Final Summary ---
 echo "========================================="

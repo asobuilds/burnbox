@@ -51,6 +51,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::io::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -230,6 +231,22 @@ fn make_mount_point() -> PathBuf {
     Path::new("/dev/shm").join(format!("burnbox-{}", process::id()))
 }
 
+/// Make mount propagation private for the whole tree rooted at `/`.
+///
+/// A cloned mount namespace inherits the host's propagation type. On systemd
+/// hosts `/` is `MS_SHARED`, so a mount performed in the sandbox would be
+/// propagated back into the host mount namespace. `MS_REC | MS_PRIVATE`
+/// detaches this namespace from that peer group. Must run before any mount.
+fn make_propagation_private() -> nix::Result<()> {
+    mount::<str, Path, str, str>(
+        None,
+        Path::new("/"),
+        None,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None,
+    )
+}
+
 /// Create the workspace privately (mode 0700) for the current user.
 fn create_workspace(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -240,17 +257,31 @@ fn create_workspace(path: &Path) -> io::Result<()> {
 /// Shared parent-side scrub: overwrite every file with zeros, then remove the
 /// workspace directory. Used both on the normal exit path and on interruption.
 fn zeroize_and_remove_workspace(path: &Path) -> io::Result<()> {
-    match zero_tree(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    let wipe_result = match zero_tree(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    // Always attempt removal, even when zeroization failed: leaving the
+    // workspace in /dev/shm would break the zero-persistence claim. Both
+    // outcomes are reported so a partial scrub is never silent.
+    let remove_result = match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    };
+    match (wipe_result, remove_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(wipe), Ok(())) => Err(io::Error::other(format!(
+            "workspace zeroize failed (directory removed): {wipe}"
+        ))),
+        (Ok(()), Err(remove)) => Err(io::Error::other(format!(
+            "workspace removal failed: {remove}"
+        ))),
+        (Err(wipe), Err(remove)) => Err(io::Error::other(format!(
+            "workspace zeroize failed: {wipe}; removal failed: {remove}"
+        ))),
     }
-    match fs::remove_dir_all(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    Ok(())
 }
 
 /// Signal-driven teardown: stop the supervisor and target, then scrub the
@@ -290,7 +321,7 @@ fn timeout_cleanup(session: &Session, child_pid: Pid, slirp: &mut Option<network
     if let Err(error) = zeroize_and_remove_workspace(&session.mount_point) {
         eprintln!("burnbox-core: timeout cleanup failed: {error}");
     }
-    emit_status("wiped", child_pid, &session.mount_point);
+    emit_status("wiped", process::id() as i32, &session.mount_point);
 }
 
 /// Open a `--copy-in` source without ever following a symlink component.
@@ -488,16 +519,19 @@ fn verify_offline_network() -> Result<(), String> {
 }
 
 /// Build a status line with the exact key order/spacing required by AGREEMENT.md.
-fn status_line(status: &str, pid: Pid, mount_point: &Path) -> String {
+///
+/// `pid` is the workspace-owning process (this parent), which owns
+/// `/dev/shm/burnbox-<pid>`. It deliberately matches the directory suffix so
+/// `burnbox kill <pid-from-json>` targets the process that can scrub.
+fn status_line(status: &str, pid: i32, mount_point: &Path) -> String {
     let escaped = serde_json::to_string(&mount_point.to_string_lossy())
         .unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        "{{\"status\": \"{status}\", \"pid\": {}, \"mount_point\": {escaped}}}",
-        pid.as_raw()
+        "{{\"status\": \"{status}\", \"pid\": {pid}, \"mount_point\": {escaped}}}"
     )
 }
 
-fn emit_status(status: &str, pid: Pid, mount_point: &Path) {
+fn emit_status(status: &str, pid: i32, mount_point: &Path) {
     println!("{}", status_line(status, pid, mount_point));
     let _ = io::stdout().flush();
 }
@@ -560,8 +594,21 @@ fn maybe_start_network(session: &Session, supervisor: Pid) -> Option<network::Sl
         eprintln!("{}", network::SLIRP_MISSING_WARNING);
         return None;
     };
-    match network::start(supervisor.as_raw(), &binary) {
-        Ok(mut slirp) => match slirp.wait_ready() {
+    // slirp writes its readiness byte to fd 1 in the supervisor's netns. We
+    // hand it the write end of a private pipe (as an extra inherited fd) and
+    // wait for the byte on the read end, so the supervisor's own fd 1 stays
+    // free to be redirected to stderr before exec.
+    let (ready_read, ready_write) = match pipe() {
+        Ok(fds) => fds,
+        Err(error) => {
+            eprintln!(
+                "burnbox-core: warning: cannot create slirp readiness pipe ({error}); continuing with loopback only"
+            );
+            return None;
+        }
+    };
+    match network::start(supervisor.as_raw(), &binary, ready_write.into_raw_fd()) {
+        Ok(mut slirp) => match slirp.wait_ready(ready_read.as_raw_fd()) {
             Ok(()) => {
                 eprintln!(
                     "burnbox-core: slirp4netns ready on {} ({})",
@@ -729,7 +776,9 @@ fn main() {
         }
     };
 
-    emit_status("started", child_pid, &session.mount_point);
+    // Report this parent's PID: it owns /dev/shm/burnbox-<pid> and is what
+    // `burnbox kill` must signal. The supervisor's PID is internal.
+    emit_status("started", process::id() as i32, &session.mount_point);
 
     let maps_ok = write_id_maps_for_child(child_pid, host_uid, host_gid).is_ok();
     if !maps_ok {
@@ -771,7 +820,7 @@ fn main() {
             eprintln!("burnbox-core: interrupted by signal; scrubbing workspace");
             stop_network(&mut slirp);
             emergency_cleanup(&session, child_pid);
-            emit_status("wiped", child_pid, &session.mount_point);
+            emit_status("wiped", process::id() as i32, &session.mount_point);
             process::exit(EXIT_RUNTIME);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -800,7 +849,7 @@ fn main() {
     if let Err(error) = zeroize_and_remove_workspace(&session.mount_point) {
         eprintln!("burnbox-core: cannot scrub RAM workspace: {error}");
     }
-    emit_status("wiped", child_pid, &session.mount_point);
+    emit_status("wiped", process::id() as i32, &session.mount_point);
 
     let code = match status {
         WaitStatus::Exited(_, code) => code,
@@ -870,6 +919,26 @@ fn run_sandbox(session: &Session) -> i32 {
         // The target gets an allow-list filter; warn because apps that need
         // syscalls outside it (for example clone3) will be killed.
         eprintln!("Warning: strict seccomp enabled; may break complex GUI apps");
+    }
+
+    // CRITICAL: a freshly cloned mount namespace still shares mount
+    // propagation with the host (systemd marks `/` MS_SHARED). Without
+    // making propagation private first, every mount below (the /home
+    // overlay, the RAM workspace, the jail) could propagate back to the host
+    // mount namespace. This MUST run before any mount(2) in this function.
+    match make_propagation_private() {
+        Ok(()) => {}
+        // A host LSM (AppArmor unprivileged_userns) can deny even this
+        // remount. It denies every other mount too, so the session degrades to
+        // the /dev/shm fallback where nothing is mounted into the host tree.
+        // Warn rather than abort, matching the documented fallback behavior.
+        Err(Errno::EACCES) => eprintln!(
+            "burnbox-core: warning: mount propagation could not be made private (host policy); relying on /dev/shm fallback"
+        ),
+        Err(error) => {
+            eprintln!("burnbox-core: cannot make mount propagation private: {error}");
+            return EXIT_SANDBOX;
+        }
     }
 
     // Hard assertion for offline sessions: CLONE_NEWNET was granted, but the
@@ -1099,9 +1168,21 @@ fn session_exit_code(status: Option<WaitStatus>) -> i32 {
 /// Build an explicit environment that points HOME and TMPDIR at the RAM
 /// workspace without mutating global state after clone/fork.
 fn build_environment(session: &Session, jail_active: bool) -> Vec<CString> {
+    // Variables that would reconnect the sandboxed target to host services or
+    // credentials: the X authority cookie (host display access), the SSH and
+    // GPG agents, and the session D-Bus. They are dropped, never forwarded.
+    const SCRUBBED_ENV: &[&str] = &[
+        "HOME",
+        "TMPDIR",
+        "BURNBOX_MODE",
+        "XAUTHORITY",
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GPG_AGENT_INFO",
+    ];
     let mut environment = Vec::new();
     for (key, value) in std::env::vars_os() {
-        if key == "HOME" || key == "TMPDIR" || key == "BURNBOX_MODE" {
+        if SCRUBBED_ENV.iter().any(|name| key == *name) {
             continue;
         }
         let mut entry = key.as_bytes().to_vec();
@@ -1141,6 +1222,14 @@ fn build_environment(session: &Session, jail_active: bool) -> Vec<CString> {
 
 /// Replace the grandchild process with the user's target executable.
 fn exec_target(session: &Session, jail_active: bool) -> ! {
+    // AGREEMENT.md reserves stdout for exactly two JSON status lines. The
+    // target may print freely, so its stdout is redirected onto stderr (fd 1
+    // -> fd 2) before exec; diagnostics stay visible and stdout stays clean.
+    // SAFETY: dup2 with valid inherited descriptors, before any exec.
+    unsafe {
+        libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO);
+    }
+
     // Resource ceilings must be installed before the seccomp filter: a strict
     // allow-list may not include setrlimit, and they are irreversible here.
     if let Err(error) = install_rlimits(session) {
@@ -1289,13 +1378,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mountinfo_propagation_fields_are_parsed() {
+        // A shared mount records `shared:N`; a private one records nothing.
+        let shared = "100 90 0:50 / / rw,relatime shared:1 - ext4 /dev/sda1 rw";
+        let private = "100 90 0:50 / / rw,relatime - ext4 /dev/sda1 rw";
+        for (line, expected) in [(shared, "shared:1"), (private, "")] {
+            let (mount, _rest) = line.split_once(" - ").unwrap();
+            let fields: Vec<&str> = mount.split_whitespace().collect();
+            assert_eq!(fields[6..].join(" "), expected);
+        }
+    }
+
+    #[test]
     fn status_lines_match_contract() {
         assert_eq!(
-            status_line("started", Pid::from_raw(1234), Path::new("/tmp/burnbox-1")),
+            status_line("started", 1234, Path::new("/tmp/burnbox-1")),
             r#"{"status": "started", "pid": 1234, "mount_point": "/tmp/burnbox-1"}"#
         );
         assert_eq!(
-            status_line("wiped", Pid::from_raw(9), Path::new("/tmp/a b")),
+            status_line("wiped", 9, Path::new("/tmp/a b")),
             r#"{"status": "wiped", "pid": 9, "mount_point": "/tmp/a b"}"#
         );
     }

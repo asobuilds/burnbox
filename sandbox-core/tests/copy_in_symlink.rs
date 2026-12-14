@@ -143,11 +143,16 @@ fn regular_copy_in_still_stages_and_scrubs() {
     );
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // stdout stays exactly two JSON lines; the target's output is on stderr.
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3, "expected started + file + wiped: {stdout}");
-    assert_eq!(lines[1], HOST_SECRET, "staged file contents changed");
+    assert_eq!(lines.len(), 2, "expected started + wiped only: {stdout}");
+    assert!(
+        stderr.contains(HOST_SECRET),
+        "staged file contents missing from stderr: {stderr}"
+    );
     let started: Value = serde_json::from_str(lines[0]).expect("started JSON");
-    let wiped: Value = serde_json::from_str(lines[2]).expect("wiped JSON");
+    let wiped: Value = serde_json::from_str(lines[1]).expect("wiped JSON");
     assert_eq!(wiped["status"], "wiped");
     assert_eq!(wiped["mount_point"], started["mount_point"]);
     let workspace = started["mount_point"].as_str().expect("mount_point");

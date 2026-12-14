@@ -57,6 +57,19 @@ func processAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// isBurnboxCore reports whether pid currently runs a burnbox-core executable,
+// guarding against PID reuse between the workspace scan and the signal. When
+// /proc/<pid>/exe is unreadable (permissions) it returns false rather than
+// risking signalling an unrelated process.
+func isBurnboxCore(pid int) bool {
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return false
+	}
+	// The exe may have been copied/installed under any path; match the name.
+	return strings.HasSuffix(filepath.Base(exe), "burnbox-core")
+}
+
 // handleList implements `burnbox list`: show active RAM workspaces and PIDs.
 func handleList(_ []string) error {
 	sessions, err := scanWorkspaces(workspaceDir)
@@ -135,6 +148,12 @@ func handleKill(args []string) error {
 	}
 	if !processAlive(pid) {
 		return fmt.Errorf("BurnBox session PID %d is stale; workspace %s needs manual cleanup", pid, filepath.Join(workspaceDir, fmt.Sprintf("burnbox-%d", pid)))
+	}
+	// Guard against PID reuse: the workspace directory can outlive the original
+	// process, and the PID may since belong to an unrelated program. Only
+	// signal a PID that is still a burnbox-core executable.
+	if !isBurnboxCore(pid) {
+		return fmt.Errorf("PID %d is no longer a burnbox-core process (stale workspace %s); refusing to signal", pid, filepath.Join(workspaceDir, fmt.Sprintf("burnbox-%d", pid)))
 	}
 
 	proc, err := os.FindProcess(pid)

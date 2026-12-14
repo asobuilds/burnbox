@@ -2,15 +2,30 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
+// repoFile resolves a path relative to the repository root, derived from this
+// test file's own location so the test works from any checkout directory.
+func repoFile(t *testing.T, rel string) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot determine test file location")
+	}
+	// thisFile is <repo>/internal/cli/validate_test.go
+	root := filepath.Join(filepath.Dir(thisFile), "..", "..")
+	return filepath.Join(root, rel)
+}
+
 // Desktop file validation test
 // The desktop file is at <project-root>/packaging/burnbox.desktop
 func TestDesktopFileValidation(t *testing.T) {
-	// Desktop file absolute path
-	desktopPath := "/home/student/projects/burnbox/packaging/burnbox.desktop"
+	// Desktop file path derived from the repository root.
+	desktopPath := repoFile(t, filepath.Join("packaging", "burnbox.desktop"))
 	
 	data, err := os.ReadFile(desktopPath)
 	if err != nil {

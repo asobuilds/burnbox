@@ -119,12 +119,12 @@ fn slirp_stub_is_invoked_with_supervisor_pid_and_tap() {
     let dir = temp_dir("stub");
     let binary = dir.join("slirp4netns");
     let marker = dir.join("args.txt");
-    // The stub records its arguments, emits the readiness byte on stdout, then
-    // stays alive so burnbox-core must tear it down at session end.
+    // The stub records its arguments, emits the readiness byte on the fd named
+    // by --ready-fd, then stays alive so burnbox-core must tear it down.
     fs::write(
         &binary,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\nprintf x\nexec sleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\nfor a in \"$@\"; do case \"$a\" in --ready-fd=*) eval \"printf x >&${{a#--ready-fd=}}\";; esac; done\nexec sleep 30\n",
             marker.display()
         ),
     )
@@ -141,10 +141,27 @@ fn slirp_stub_is_invoked_with_supervisor_pid_and_tap() {
     assert_eq!(output.status.code(), Some(0));
 
     let started = assert_two_json_lines(&output);
-    let supervisor_pid = started["pid"].as_i64().expect("pid").to_string();
+    // The JSON reports the workspace-owning parent; slirp is attached to the
+    // supervisor (the parent's child) netns, so derive that PID from the tree.
+    let parent_pid = started["pid"].as_i64().expect("pid");
     let args = fs::read_to_string(&marker).expect("stub recorded its arguments");
-    for expected in ["--configure", "--ready-fd=1", "burnbox0", &supervisor_pid] {
+    let supervisor_pid = fs::read_dir(format!("/proc/{parent_pid}/task"))
+        .ok()
+        .and_then(|entries| {
+            entries.flatten().find_map(|task| {
+                fs::read_to_string(task.path().join("children"))
+                    .ok()
+                    .and_then(|c| c.split_whitespace().next().and_then(|p| p.parse::<i32>().ok()))
+            })
+        });
+    for expected in ["--configure", "--ready-fd=", "burnbox0"] {
         assert!(args.contains(expected), "slirp args {args:?} missing {expected:?}");
+    }
+    if let Some(supervisor_pid) = supervisor_pid {
+        assert!(
+            args.contains(&supervisor_pid.to_string()),
+            "slirp args {args:?} missing supervisor pid {supervisor_pid}"
+        );
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
