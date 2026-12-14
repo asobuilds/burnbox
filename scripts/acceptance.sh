@@ -146,7 +146,7 @@ set -e
 
 SHM_AFTER_T2=$(ls -d /dev/shm/burnbox-* 2>/dev/null | wc -l || true)
 
-if echo "$OUTPUT2" | grep -q "unexpected option '--screenshot'"; then
+if echo "$OUTPUT2" | grep -qE "unexpected option '--screenshot'|does not support --screenshot"; then
     echo "⚠️  Test 2 SKIPPED: no native viewer (xdg-open doesn't support --screenshot)"
     SKIPS=$((SKIPS + 1))
 elif [ "$RC2" -ne 0 ]; then
@@ -195,7 +195,7 @@ else
 
     SHM_AFTER_T3=$(ls -d /dev/shm/burnbox-* 2>/dev/null | wc -l || true)
 
-    if echo "$OUTPUT3" | grep -q "unexpected option '--screenshot'"; then
+    if echo "$OUTPUT3" | grep -qE "unexpected option '--screenshot'|does not support --screenshot"; then
         echo "⚠️  Test 3 SKIPPED: no native viewer (xdg-open doesn't support --screenshot)"
         SKIPS=$((SKIPS + 1))
     elif [ "$RC3" -ne 0 ]; then

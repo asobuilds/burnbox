@@ -140,3 +140,70 @@ func TestExitErrorCarriesCode(t *testing.T) {
 		t.Fatalf("exitError must expose ExitCode()==3, got %v", err)
 	}
 }
+
+func TestViewerArgsScreenshotOrdering(t *testing.T) {
+	// Firefox: --headless --screenshot <path> <url> (screenshot before URL).
+	ff := strings.Join(viewerArgs("/usr/lib/firefox/firefox", "https://e.com", "/tmp/s.png"), " ")
+	if !strings.Contains(ff, "--headless --screenshot /tmp/s.png https://e.com") {
+		t.Fatalf("firefox screenshot ordering wrong: %s", ff)
+	}
+
+	// Chromium: x11 + no-sandbox, --headless=new --screenshot=<path> <url>.
+	ch := strings.Join(viewerArgs("/usr/bin/chromium", "https://e.com", "/tmp/s.png"), " ")
+	for _, want := range []string{
+		"--ozone-platform=x11", "--no-sandbox",
+		"--headless=new --screenshot=/tmp/s.png https://e.com",
+	} {
+		if !strings.Contains(ch, want) {
+			t.Fatalf("chrome args %q missing %q", ch, want)
+		}
+	}
+
+	// xdg-open must never receive --screenshot.
+	xdg := strings.Join(viewerArgs("/usr/bin/xdg-open", "report.pdf", "/tmp/s.png"), " ")
+	if strings.Contains(xdg, "--screenshot") {
+		t.Fatalf("xdg-open got --screenshot: %s", xdg)
+	}
+}
+
+func TestSanitizeCoreEnv(t *testing.T) {
+	env := []string{
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0",
+		"XDG_SESSION_TYPE=wayland",
+		"GDK_BACKEND=wayland",
+		"http_proxy=http://127.0.0.1:1",
+		"HTTPS_PROXY=http://127.0.0.1:1",
+		"XAUTHORITY=/run/user/1000/gdm/Xauthority",
+		"PATH=/usr/bin",
+	}
+	got := sanitizeCoreEnv(env, ":99")
+	joined := strings.Join(got, "\n")
+	for _, banned := range []string{
+		"DISPLAY=:0", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE=wayland",
+		"GDK_BACKEND=wayland", "http_proxy", "HTTPS_PROXY", "XAUTHORITY",
+	} {
+		if strings.Contains(joined, banned) {
+			t.Errorf("sanitizeCoreEnv kept %q:\n%s", banned, joined)
+		}
+	}
+	for _, want := range []string{
+		"DISPLAY=:99", "XDG_SESSION_TYPE=x11", "GDK_BACKEND=x11",
+		"QT_QPA_PLATFORM=xcb", "PATH=/usr/bin",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("sanitizeCoreEnv missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Count(joined, "DISPLAY=") != 1 {
+		t.Errorf("DISPLAY must appear exactly once:\n%s", joined)
+	}
+}
+
+func TestSanitizeCoreEnvPreserveProxy(t *testing.T) {
+	env := []string{"BURNBOX_PRESERVE_PROXY=1", "http_proxy=http://10.0.0.1:3128"}
+	joined := strings.Join(sanitizeCoreEnv(env, ":99"), "\n")
+	if !strings.Contains(joined, "http_proxy=http://10.0.0.1:3128") {
+		t.Fatalf("proxy not preserved on request:\n%s", joined)
+	}
+}

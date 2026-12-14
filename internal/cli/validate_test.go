@@ -26,7 +26,7 @@ func repoFile(t *testing.T, rel string) string {
 func TestDesktopFileValidation(t *testing.T) {
 	// Desktop file path derived from the repository root.
 	desktopPath := repoFile(t, filepath.Join("packaging", "burnbox.desktop"))
-	
+
 	data, err := os.ReadFile(desktopPath)
 	if err != nil {
 		t.Fatalf("failed to read desktop file %s: %v", desktopPath, err)

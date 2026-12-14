@@ -31,7 +31,14 @@ fn sandbox_root_is_private_and_does_not_leak_home_overlay() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_burnbox-core"))
         .args([
-            "--mode", "online", "--ram-mb", "16", "--target", "/bin/sleep", "--", "5",
+            "--mode",
+            "online",
+            "--ram-mb",
+            "16",
+            "--target",
+            "/bin/sleep",
+            "--",
+            "5",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -42,8 +49,8 @@ fn sandbox_root_is_private_and_does_not_leak_home_overlay() {
     let stdout = child.stdout.take().expect("stdout");
     let mut lines = BufReader::new(stdout).lines();
     let started = lines.next().expect("started line").expect("read started");
-    let parent_pid: i32 = serde_json::from_str::<serde_json::Value>(&started)
-        .expect("started JSON")["pid"]
+    let parent_pid: i32 = serde_json::from_str::<serde_json::Value>(&started).expect("started JSON")
+        ["pid"]
         .as_i64()
         .expect("pid") as i32;
 
@@ -118,9 +125,11 @@ fn host_home_mountinfo_lines() -> usize {
     fs::read_to_string("/proc/self/mountinfo")
         .map(|text| {
             text.lines()
-                .filter(|line| line.split(" - ").next().is_some_and(|m| {
-                    m.split_whitespace().nth(4) == Some("/home")
-                }))
+                .filter(|line| {
+                    line.split(" - ")
+                        .next()
+                        .is_some_and(|m| m.split_whitespace().nth(4) == Some("/home"))
+                })
                 .count()
         })
         .unwrap_or(0)

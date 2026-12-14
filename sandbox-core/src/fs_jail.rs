@@ -130,7 +130,16 @@ impl Jail {
 
     /// Build the jail and pivot into it. On any failure the partial mounts are
     /// detached and the caller falls back to the overlay behavior.
-    pub fn setup(workspace: &Path, ram_mb: u64, target: &Path) -> Result<Jail, String> {
+    ///
+    /// When `resolv_conf` is given (online sessions) it is written to the jail's
+    /// `/etc/resolv.conf` before the pivot, so the target resolves through
+    /// slirp instead of the host's unreachable loopback stub.
+    pub fn setup(
+        workspace: &Path,
+        ram_mb: u64,
+        target: &Path,
+        resolv_conf: Option<&str>,
+    ) -> Result<Jail, String> {
         // AppImage payloads live under /tmp/.mount_* and are not covered by the
         // static /usr /lib /lib64 /bin bind list. Refuse the jail so the caller
         // can fall back to the overlay with a warning instead of hiding the
@@ -147,6 +156,15 @@ impl Jail {
         for dir in JAIL_DIRS {
             fs::create_dir_all(root.join(dir))
                 .map_err(|error| format!("create jail directory {dir}: {error}"))?;
+        }
+
+        // The jail has its own /etc; give online sessions a working resolver
+        // pointing at slirp, before the pivot hides the host.
+        if let Some(contents) = resolv_conf {
+            fs::create_dir_all(root.join("etc"))
+                .map_err(|error| format!("create jail /etc: {error}"))?;
+            fs::write(root.join("etc/resolv.conf"), contents)
+                .map_err(|error| format!("write jail resolv.conf: {error}"))?;
         }
 
         let mut jail = Jail {

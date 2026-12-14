@@ -63,6 +63,48 @@ func replaceEnv(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
+// sanitizeCoreEnv prepares the environment for burnbox-core: it drops host
+// proxy settings (unreachable inside the netns unless preserved), the host X
+// cookie and Wayland/display hints, and forces the X11 code paths. DISPLAY is
+// replaced (never duplicated) with the Xephyr/orchestrator display.
+func sanitizeCoreEnv(env []string, display string) []string {
+	preserveProxy := false
+	for _, entry := range env {
+		if entry == "BURNBOX_PRESERVE_PROXY=1" {
+			preserveProxy = true
+			break
+		}
+	}
+	proxyKeys := map[string]bool{
+		"http_proxy": true, "https_proxy": true, "all_proxy": true, "no_proxy": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+	}
+	drop := map[string]bool{
+		"XAUTHORITY": true, "WAYLAND_DISPLAY": true, "XDG_SESSION_TYPE": true,
+		"GDK_BACKEND": true, "QT_QPA_PLATFORM": true, "DISPLAY": true,
+	}
+	out := make([]string, 0, len(env)+4)
+	for _, entry := range env {
+		key := entry
+		if i := strings.IndexByte(entry, '='); i >= 0 {
+			key = entry[:i]
+		}
+		if drop[key] {
+			continue
+		}
+		if proxyKeys[key] && !preserveProxy {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out,
+		"DISPLAY="+display,
+		"XDG_SESSION_TYPE=x11",
+		"GDK_BACKEND=x11",
+		"QT_QPA_PLATFORM=xcb",
+	)
+}
+
 // Execute runs the burnbox CLI.
 func Execute() error {
 	if len(os.Args) < 2 {
@@ -156,12 +198,19 @@ func handleOpen(args []string) error {
 	// 3. Fallback to ./bin/burnbox-core
 	corePath := resolveCorePath()
 
-	// Set up display (Xephyr probe or host DISPLAY)
-	display := setupXephyrDisplay()
+	// Set up display (Xephyr probe or host DISPLAY). Xephyr, when started, is
+	// stopped after the session so it never leaks.
+	display, xephyr := setupXephyrDisplay()
+	if xephyr != nil {
+		defer func() {
+			_ = xephyr.Process.Kill()
+			_, _ = xephyr.Process.Wait()
+		}()
+	}
 	coreCmd := exec.Command(corePath, cmdArgs...)
 	// Replace, never append: a duplicate DISPLAY makes getenv() return the
 	// host value and silently defeats the Xephyr display isolation.
-	coreCmd.Env = replaceEnv(os.Environ(), "DISPLAY", display)
+	coreCmd.Env = sanitizeCoreEnv(os.Environ(), display)
 
 	// Pass burnbox-core's stdout through to the terminal so the AGREEMENT.md
 	// JSON contract (the "started" and "wiped" lines) stays visible to the
@@ -262,10 +311,8 @@ func buildCoreArgs(
 		if exe == "" {
 			return nil, fmt.Errorf("no suitable viewer found (firefox/chromium/xdg-open)")
 		}
-		cmdArgs = append(cmdArgs, "--target", exe, "--", "--no-remote", target)
-		if screenshotPath != "" {
-			cmdArgs = append(cmdArgs, "--screenshot", screenshotPath)
-		}
+		cmdArgs = append(cmdArgs, "--target", exe, "--")
+		cmdArgs = append(cmdArgs, viewerArgs(exe, target, screenshotPath)...)
 		return cmdArgs, nil
 	}
 
@@ -287,11 +334,60 @@ func buildCoreArgs(
 		// No viewer binary: still let the core run, but surface the problem.
 		return nil, fmt.Errorf("no suitable viewer found (firefox/chromium/xdg-open)")
 	}
-	cmdArgs = append(cmdArgs, "--target", exe, "--", basename)
-	if screenshotPath != "" {
-		cmdArgs = append(cmdArgs, "--screenshot", screenshotPath)
-	}
+	// burnbox-core rewrites a relative staged basename to its absolute
+	// workspace path, so the viewer receives a real location.
+	cmdArgs = append(cmdArgs, "--target", exe, "--")
+	cmdArgs = append(cmdArgs, viewerArgs(exe, basename, screenshotPath)...)
 	return cmdArgs, nil
+}
+
+// viewerKind classifies a viewer by basename so the right screenshot flags and
+// platform switches are emitted.
+type viewerKind int
+
+const (
+	viewerOther viewerKind = iota
+	viewerFirefox
+	viewerChrome
+)
+
+func classifyViewer(path string) viewerKind {
+	base := strings.ToLower(filepath.Base(path))
+	switch {
+	case strings.Contains(base, "firefox"):
+		return viewerFirefox
+	case strings.Contains(base, "chrom"), strings.Contains(base, "chrome"):
+		return viewerChrome
+	default:
+		return viewerOther
+	}
+}
+
+// viewerArgs builds the arguments passed to the viewer after "--".
+//
+//   - Firefox:   --headless --screenshot <path> <url>  (screenshot before URL)
+//   - Chromium:  --headless=new --screenshot=<path> <url> (+ x11, no-sandbox)
+//   - other:     no --screenshot flag is ever appended (xdg-open rejects it)
+func viewerArgs(viewer, target, screenshot string) []string {
+	switch classifyViewer(viewer) {
+	case viewerFirefox:
+		args := []string{"--no-remote"}
+		if screenshot != "" {
+			args = append(args, "--headless", "--screenshot", screenshot)
+		}
+		return append(args, target)
+	case viewerChrome:
+		args := []string{"--ozone-platform=x11", "--no-sandbox"}
+		if screenshot != "" {
+			args = append(args, "--headless=new", "--screenshot="+screenshot)
+		}
+		return append(args, target)
+	default:
+		if screenshot != "" {
+			fmt.Fprintf(os.Stderr, "warn: viewer %s does not support --screenshot; ignoring\n", viewer)
+		}
+		return []string{target}
+	}
 }
 
 // containsBasename reports whether any path in paths has the given basename.
@@ -379,25 +475,26 @@ func isNativeELF(path string) bool {
 	return false
 }
 
-// setupXephyrDisplay probes for Xephyr display isolation.
-func setupXephyrDisplay() string {
+// setupXephyrDisplay probes for Xephyr display isolation. It returns the
+// display to use and, when Xephyr was started, the process so the caller can
+// terminate it after the session. Xephyr runs with -ac (access control
+// disabled) because XAUTHORITY is deliberately stripped from the sandbox.
+func setupXephyrDisplay() (string, *exec.Cmd) {
 	xephyrPath := "/usr/bin/Xephyr"
-	xephyrInfo, err := os.Stat(xephyrPath)
-	if err != nil {
+	if _, err := os.Stat(xephyrPath); err != nil {
 		// Xephyr not available, fall back to host DISPLAY
 		fmt.Fprintf(os.Stderr, "warn: Xephyr not available; using host DISPLAY\n")
-		return getHostDisplay()
+		return getHostDisplay(), nil
 	}
-	_ = xephyrInfo // just checking existence
 
-	// Try to launch Xephyr on a new display number
+	// Try to launch Xephyr on a new display number.
 	displayNum := "99"
-	xephyrCmd := exec.Command(xephyrPath, ":"+displayNum, "-screen", "1280x800")
+	xephyrCmd := exec.Command(xephyrPath, ":"+displayNum, "-screen", "1280x800", "-ac")
 	xephyrCmd.Stdout = nil
 	xephyrCmd.Stderr = nil
 	if err := xephyrCmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "warn: failed to start Xephyr: %v; using host DISPLAY\n", err)
-		return getHostDisplay()
+		return getHostDisplay(), nil
 	}
 
 	// Wait for the X11 socket to appear
@@ -417,13 +514,13 @@ func setupXephyrDisplay() string {
 
 	select {
 	case <-done:
-		// Xephyr started successfully - will be killed when burnbox-core session ends
-		return ":" + displayNum
+		// Xephyr started successfully; the caller stops it after the session.
+		return ":" + displayNum, xephyrCmd
 	case <-time.After(3 * time.Second):
 		// Timeout: kill Xephyr and fall back to host DISPLAY
-		xephyrCmd.Process.Kill()
+		_ = xephyrCmd.Process.Kill()
 		fmt.Fprintf(os.Stderr, "warn: Xephyr probe timed out; using host DISPLAY\n")
-		return getHostDisplay()
+		return getHostDisplay(), nil
 	}
 }
 
