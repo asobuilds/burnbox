@@ -1,16 +1,19 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"burnbox/internal/config"
@@ -202,9 +205,18 @@ func handleOpen(args []string) error {
 	// stopped after the session so it never leaks.
 	display, xephyr := setupXephyrDisplay()
 	if xephyr != nil {
+		pid := xephyr.Process.Pid
+		num, _ := strconv.Atoi(strings.TrimPrefix(display, ":"))
 		defer func() {
 			_ = xephyr.Process.Kill()
 			_, _ = xephyr.Process.Wait()
+			// Remove the lock/socket only if they belong to this session's
+			// Xephyr (never a concurrent server's).
+			if data, err := os.ReadFile(xephyrLockPath(num)); err == nil &&
+				strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
+				_ = os.Remove(xephyrLockPath(num))
+				_ = os.Remove(xephyrSocketPath(num))
+			}
 		}()
 	}
 	coreCmd := exec.Command(corePath, cmdArgs...)
@@ -475,6 +487,49 @@ func isNativeELF(path string) bool {
 	return false
 }
 
+// xephyrLockPath / xephyrSocketPath are the standard X server rendezvous files.
+func xephyrLockPath(n int) string   { return fmt.Sprintf("/tmp/.X%d-lock", n) }
+func xephyrSocketPath(n int) string { return fmt.Sprintf("/tmp/.X11-unix/X%d", n) }
+
+// chooseXephyrDisplay returns the first free display number >= base.
+//
+// A lock file held by a dead process is stale: the lock and socket are removed
+// and the display reused. A lock held by a live process is skipped. The
+// functions are injected so the stale-lock recovery is unit-testable.
+func chooseXephyrDisplay(base int, lockPath, socketPath func(int) string, pidAlive func(int) bool) int {
+	for n := base; n < base+32; n++ {
+		data, err := os.ReadFile(lockPath(n))
+		if err != nil {
+			return n // no lock: free
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		if pid > 0 && pidAlive(pid) {
+			continue // display in use by a live process
+		}
+		// Stale lock from a dead X server: clean up and reuse.
+		_ = os.Remove(lockPath(n))
+		_ = os.Remove(socketPath(n))
+		return n
+	}
+	return base
+}
+
+// waitForXSocket waits until the X display socket exists and accepts a
+// connection (the server is actually listening), or the timeout elapses.
+func waitForXSocket(socketPath string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fi, err := os.Stat(socketPath); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			if conn, derr := net.DialTimeout("unix", socketPath, 200*time.Millisecond); derr == nil {
+				_ = conn.Close()
+				return true
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return false
+}
+
 // setupXephyrDisplay probes for Xephyr display isolation. It returns the
 // display to use and, when Xephyr was started, the process so the caller can
 // terminate it after the session. Xephyr runs with -ac (access control
@@ -487,41 +542,35 @@ func setupXephyrDisplay() (string, *exec.Cmd) {
 		return getHostDisplay(), nil
 	}
 
-	// Try to launch Xephyr on a new display number.
-	displayNum := "99"
-	xephyrCmd := exec.Command(xephyrPath, ":"+displayNum, "-screen", "1280x800", "-ac")
+	// Recover from a stale :99 lock (killed Xephyr) or pick the next free one.
+	num := chooseXephyrDisplay(99, xephyrLockPath, xephyrSocketPath, func(pid int) bool {
+		return syscall.Kill(pid, 0) == nil
+	})
+	display := fmt.Sprintf(":%d", num)
+
+	// Capture Xephyr's stderr so a failure reports the real reason instead of
+	// only "cannot open display".
+	var stderr bytes.Buffer
+	xephyrCmd := exec.Command(xephyrPath, display, "-screen", "1280x800", "-ac")
 	xephyrCmd.Stdout = nil
-	xephyrCmd.Stderr = nil
+	xephyrCmd.Stderr = &stderr
 	if err := xephyrCmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "warn: failed to start Xephyr: %v; using host DISPLAY\n", err)
+		fmt.Fprintf(os.Stderr, "warn: failed to start Xephyr on %s: %v; using host DISPLAY\n", display, err)
 		return getHostDisplay(), nil
 	}
 
-	// Wait for the X11 socket to appear
-	socketPath := "/tmp/.X11-unix/X" + displayNum
-	done := make(chan bool, 1)
-	go func() {
-		for i := 0; i < 30; i++ {
-			fi, statErr := os.Stat(socketPath)
-			if statErr == nil && fi.Mode()&os.ModeSocket != 0 {
-				done <- true
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		done <- false
-	}()
-
-	select {
-	case <-done:
+	// Wait until the display socket exists and accepts connections before the
+	// viewer is launched.
+	if waitForXSocket(xephyrSocketPath(num), 3*time.Second) {
 		// Xephyr started successfully; the caller stops it after the session.
-		return ":" + displayNum, xephyrCmd
-	case <-time.After(3 * time.Second):
-		// Timeout: kill Xephyr and fall back to host DISPLAY
-		_ = xephyrCmd.Process.Kill()
-		fmt.Fprintf(os.Stderr, "warn: Xephyr probe timed out; using host DISPLAY\n")
-		return getHostDisplay(), nil
+		return display, xephyrCmd
 	}
+
+	// Timeout: kill Xephyr, show its stderr, fall back to host DISPLAY.
+	_ = xephyrCmd.Process.Kill()
+	_, _ = xephyrCmd.Process.Wait()
+	fmt.Fprintf(os.Stderr, "warn: Xephyr did not open %s within 3s; using host DISPLAY\nXephyr stderr:\n%s\n", display, stderr.String())
+	return getHostDisplay(), nil
 }
 
 // getHostDisplay returns the current host DISPLAY environment variable.
@@ -585,7 +634,7 @@ func defaultDoctorCheckFunc() doctorCheckResult {
 	results = append(results, doctorCheckResult{
 		Name:    "Xephyr display probe",
 		Passed:  xephyrOK,
-		Details: "Xephyr binary present and can open display",
+		Details: fmt.Sprintf("Xephyr runnable=%v; %s", xephyrOK, xephyrLockStatus()),
 	})
 
 	// Check 4: Seccomp available
@@ -618,6 +667,16 @@ func defaultDoctorCheckFunc() doctorCheckResult {
 		Name:    "slirp4netns for online URLs",
 		Passed:  true, // always PASS; details indicate capability level
 		Details: slirpOK,
+	})
+
+	// Check 8: can the parent enter the sandbox netns? That is exactly what
+	// slirp4netns must do, and it fails after uid/gid mapping unless the
+	// supervisor is dumpable / PR_SET_PTRACER_ANY.
+	netnsOK, netnsDetail := checkSlirpNetnsAccess()
+	results = append(results, doctorCheckResult{
+		Name:    "slirp4netns netns access",
+		Passed:  netnsOK,
+		Details: netnsDetail,
 	})
 
 	// Print the results table
@@ -833,4 +892,128 @@ func checkSlirp4netnsAvailable() string {
 		return "slirp4netns found on PATH; online URLs supported"
 	}
 	return "slirp4netns not found; online URLs will be loopback-only"
+}
+
+// xephyrLockStatus reports the state of the first candidate X display, so the
+// doctor output distinguishes a free display from a live or stale lock.
+func xephyrLockStatus() string {
+	for n := 99; n < 132; n++ {
+		data, err := os.ReadFile(xephyrLockPath(n))
+		if err != nil {
+			return fmt.Sprintf("display :%d free", n)
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		if pid > 0 && syscall.Kill(pid, 0) == nil {
+			return fmt.Sprintf("display :%d held by live pid %d", n, pid)
+		}
+		return fmt.Sprintf("display :%d has a stale lock (pid %d not running)", n, pid)
+	}
+	return "no free display in :99..:131"
+}
+
+// readStartedPID reads the core's "started" JSON line from r within timeout.
+func readStartedPID(r io.Reader, timeout time.Duration) (int, bool) {
+	type result struct {
+		pid int
+		ok  bool
+	}
+	ch := make(chan result, 1)
+	go func() {
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			var s statusLine
+			if json.Unmarshal(scanner.Bytes(), &s) == nil && s.Status == "started" {
+				ch <- result{s.PID, true}
+				return
+			}
+		}
+		ch <- result{0, false}
+	}()
+	select {
+	case res := <-ch:
+		return res.pid, res.ok
+	case <-time.After(timeout):
+		return 0, false
+	}
+}
+
+// childPID returns the first child of parent, or 0.
+func childPID(parent int) int {
+	taskDir := fmt.Sprintf("/proc/%d/task", parent)
+	entries, err := os.ReadDir(taskDir)
+	if err != nil {
+		return 0
+	}
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(taskDir, entry.Name(), "children"))
+		if err != nil {
+			continue
+		}
+		if fields := strings.Fields(string(data)); len(fields) > 0 {
+			if pid, err := strconv.Atoi(fields[0]); err == nil {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+// checkSlirpNetnsAccess spawns a short-lived sandbox and reports whether the
+// parent can open the supervisor's /proc/<pid>/ns/net (what slirp4netns needs
+// to setns). The "started" line is emitted before the uid/gid maps and the
+// dumpable handshake complete, so the netns path is polled until the
+// supervisor becomes dumpable or the deadline elapses.
+func checkSlirpNetnsAccess() (bool, string) {
+	core := resolveCorePath()
+	if _, err := os.Stat(core); err != nil {
+		return true, "SKIP: burnbox-core not found; cannot probe netns access"
+	}
+	cmd := exec.Command(core, "--mode", "offline", "--ram-mb", "8", "--target", "/bin/sleep", "--", "3")
+	var stderrBuf bytes.Buffer
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return true, "SKIP: " + err.Error()
+	}
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		return true, "SKIP: cannot start burnbox-core: " + err.Error()
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	startedPID, ok := readStartedPID(stdout, 5*time.Second)
+	if !ok {
+		return true, "SKIP: burnbox-core did not start a sandbox (userns/netns unavailable)"
+	}
+	supervisor := childPID(startedPID)
+	if supervisor == 0 {
+		return true, "SKIP: could not locate the sandbox supervisor process"
+	}
+
+	netns := fmt.Sprintf("/proc/%d/ns/net", supervisor)
+	var openErr error
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		file, err := os.Open(netns)
+		if err == nil {
+			_ = file.Close()
+			openErr = nil
+			break
+		}
+		openErr = err
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if openErr == nil {
+		return true, fmt.Sprintf("%s openable from parent (slirp4netns can setns)", netns)
+	}
+	if strings.Contains(stderrBuf.String(), "cannot write uid/gid maps") {
+		return true, "SKIP: host userns limit blocked uid/gid maps; netns probe inconclusive"
+	}
+	return false, fmt.Sprintf("%s NOT openable from parent: %v", netns, openErr)
 }
