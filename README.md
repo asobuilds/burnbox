@@ -71,7 +71,7 @@ All diagnostics go to stderr. Exit codes are `0` clean, `1` runtime error, `2` n
 
 ### Glycin and sandboxed Firefox
 
-Modern Firefox loads images through Glycin (the GNOME image loader), which spawns its own sandboxed helper (`bwrap`/seccomp). That nested sandbox conflicts with BurnBox's outer seccomp filter and Firefox exits with `Exiting due to channel error`. BurnBox therefore exports `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` to the viewer: only Glycin's inner sandbox is disabled, while BurnBox's namespace and seccomp boundary remains installed before `execve`. The variable name deliberately spells out the trade-off.
+Modern Firefox loads images through Glycin (the GNOME image loader), which normally spawns its own sandboxed helper (`bwrap`/seccomp). That nested sandbox can never start inside BurnBox: bubblewrap needs `mount(2)`, which the seccomp deny-list always kills, and the helper's death surfaces as Firefox's `Exiting due to channel error`. BurnBox therefore exports `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` (honored by Glycin 1.x) and, because Glycin 2.x ignores that variable, also places a `bwrap` compatibility stub first on the viewer's `PATH` that reports the failure Glycin 2.x recognizes, so it falls back to an unsandboxed loader with its own `WARNING: Glycin running without sandbox`. Only Glycin's inner sandbox is affected; BurnBox's namespace and seccomp boundary remains installed before `execve`.
 
 ### Release and verification method
 

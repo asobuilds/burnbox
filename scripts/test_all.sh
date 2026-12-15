@@ -19,16 +19,18 @@ STEP_NAMES=()
 STEP_RESULTS=()
 
 TMP_FILES=()
-new_tmp() {
-    local file
-    file=$(mktemp)
-    TMP_FILES+=("$file")
-    echo "$file"
+NEW_TMP=""
+# make_tmp registers a fresh temp file. It must not be called via $(...):
+# the array append would happen in the subshell and never reach cleanup.
+make_tmp() {
+    NEW_TMP=$(mktemp)
+    TMP_FILES+=("$NEW_TMP")
 }
 cleanup() {
     for file in "${TMP_FILES[@]:-}"; do
         [ -n "$file" ] && rm -f "$file"
     done
+    return 0
 }
 trap cleanup EXIT
 
@@ -60,9 +62,9 @@ snapshot_processes() {
 }
 
 echo "=== Baseline: /dev/shm and helper processes ==="
-SHM_BASELINE=$(new_tmp)
+make_tmp; SHM_BASELINE=$NEW_TMP
 ls -d /dev/shm/burnbox-* 2>/dev/null >"$SHM_BASELINE" || true
-PROC_BASELINE=$(new_tmp)
+make_tmp; PROC_BASELINE=$NEW_TMP
 snapshot_processes >"$PROC_BASELINE"
 echo "burnbox-* workspaces before: $(wc -l <"$SHM_BASELINE")"
 echo "helper processes before: $(wc -l <"$PROC_BASELINE")"
@@ -75,7 +77,7 @@ run_step "acceptance.sh" ./scripts/acceptance.sh
 
 echo ""
 echo "=== Post-run leak checks ==="
-SHM_NOW=$(new_tmp)
+make_tmp; SHM_NOW=$NEW_TMP
 ls -d /dev/shm/burnbox-* 2>/dev/null >"$SHM_NOW" || true
 NEW_SHM=$(comm -13 <(sort "$SHM_BASELINE") <(sort "$SHM_NOW") || true)
 if [ -n "$NEW_SHM" ]; then
@@ -90,7 +92,7 @@ else
 fi
 
 # Give teardown a few seconds to finish, then require no new helper process.
-PROC_NOW=$(new_tmp)
+make_tmp; PROC_NOW=$NEW_TMP
 NEW_PROCS=""
 for attempt in 1 2 3 4 5; do
     snapshot_processes >"$PROC_NOW"

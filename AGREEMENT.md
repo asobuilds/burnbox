@@ -42,7 +42,9 @@ Both agents agree to strictly adhere to this CLI interface so Go and Rust can be
   `BURNBOX_PRESERVE_PROXY=1`):
     `XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`,
     `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` (Glycin's nested sandbox conflicts
-    with BurnBox seccomp; the outer BurnBox filter is still installed).
+    with BurnBox seccomp; the outer BurnBox filter is still installed). Glycin 2.x
+    ignores that variable, so the core also prepends a workspace `bwrap` compat
+    stub to `PATH`; the nested sandbox can never start because `mount(2)` is denied.
 - Host prerequisite: on Ubuntu 24.04+ with
   `kernel.apparmor_restrict_unprivileged_userns=1`, the packaged AppArmor profile
   (`packaging/apparmor/burnbox-core`) must be installed and reloaded for mounts,
