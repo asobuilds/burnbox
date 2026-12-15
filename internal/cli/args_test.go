@@ -80,6 +80,23 @@ func TestBuildCoreArgsNoViewer(t *testing.T) {
 	}
 }
 
+func TestBuildCoreArgsScreenshotAbsolutePath(t *testing.T) {
+	args, err := buildCoreArgs(
+		"/host/report.html", "online", 256, nil, "/tmp/bb_acc_shot.png",
+		stubViewer("/snap/firefox/current/usr/lib/firefox/firefox"),
+	)
+	if err != nil {
+		t.Fatalf("buildCoreArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--screenshot /tmp/bb_acc_shot.png") {
+		t.Fatalf("expected absolute screenshot path in args: %v", args)
+	}
+	if !strings.Contains(joined, "--headless") {
+		t.Fatalf("expected headless for firefox screenshot: %v", args)
+	}
+}
+
 func TestReplaceEnvDeduplicates(t *testing.T) {
 	env := []string{"PATH=/bin", "DISPLAY=:0", "HOME=/root", "DISPLAY=:1"}
 	got := replaceEnv(env, "DISPLAY", ":99")

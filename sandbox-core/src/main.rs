@@ -1547,7 +1547,7 @@ fn run_sandbox(session: &Session) -> i32 {
                 }
                 Err(error) => {
                     eprintln!("burnbox-core: cannot hide host /home: {error}");
-                    let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false);
+                    let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false, false);
                     return EXIT_SECURITY;
                 }
             }
@@ -1555,14 +1555,14 @@ fn run_sandbox(session: &Session) -> i32 {
         Ok(_) => {
             eprintln!("burnbox-core: /home is not a directory; cannot hide host home");
             if ram_mounted {
-                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false);
+                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false, false);
                 return EXIT_SECURITY;
             }
         }
         Err(error) => {
             eprintln!("burnbox-core: cannot inspect /home: {error}");
             if ram_mounted {
-                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false);
+                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false, false);
                 return EXIT_SECURITY;
             }
         }
@@ -1605,18 +1605,42 @@ fn run_sandbox(session: &Session) -> i32 {
         Err(error) => eprintln!("burnbox-core: warning: fresh /proc unavailable: {error}"),
     }
 
+    // Stage host files before hiding /tmp: copy-in reads absolute host source
+    // paths (often under /tmp). Staged copies land in the RAM workspace.
+    if let Err(error) = copy_in_files(session) {
+        eprintln!("burnbox-core: copy-in failed: {error}");
+        let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, false, false, false);
+        return EXIT_RUNTIME;
+    }
+
+    // Hide host /tmp (like /home) so host temp files are not readable by the
+    // target in overlay mode. Done after copy-in (source paths may be in /tmp)
+    // and before X11 bind so the X11 socket can be re-mounted on top.
+    let mut tmp_mounted = false;
+    if !session.fs_jail {
+        match mount(
+            Some("tmpfs"),
+            Path::new("/tmp"),
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("size=64m,mode=1777"),
+        ) {
+            Ok(()) => {
+                tmp_mounted = true;
+                let _ = fs::create_dir_all("/tmp/.X11-unix");
+            }
+            Err(Errno::EACCES) if !ram_mounted => {
+                eprintln!("burnbox-core: /tmp overlay denied by host policy; continuing without /tmp hide");
+            }
+            Err(error) => {
+                eprintln!("burnbox-core: warning: cannot hide host /tmp: {error}");
+            }
+        }
+    }
+
     // Make a host X11 display (Xephyr on /tmp/.X11-unix) reachable from the
     // viewer. Skipped under the jail: pivot_root hides the host /tmp anyway.
     let x11_mounted = !session.fs_jail && mount_x11_unix_dir();
-
-    // Stage host files after workspace/mount setup but before exec. Anything
-    // placed here is inside the RAM workspace and will be scrubbed on exit.
-    // It must happen before pivot_root, which hides all host paths.
-    if let Err(error) = copy_in_files(session) {
-        eprintln!("burnbox-core: copy-in failed: {error}");
-        let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, false);
-        return EXIT_RUNTIME;
-    }
 
     // Optional filesystem jail. A host LSM that denies mount/pivot_root, or an
     // AppImage runtime whose payload lives under /tmp/.mount_*, only produces a
@@ -1674,7 +1698,7 @@ fn run_sandbox(session: &Session) -> i32 {
         Ok(ForkResult::Parent { child }) => child,
         Err(error) => {
             eprintln!("burnbox-core: target fork failed: {error}");
-            let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, jail_active);
+            let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, tmp_mounted, jail_active);
             if let Some(jail) = &jail {
                 jail.finish();
             }
@@ -1711,7 +1735,7 @@ fn run_sandbox(session: &Session) -> i32 {
         }
     }
 
-    if let Err(error) = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, jail_active) {
+    if let Err(error) = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, tmp_mounted, jail_active) {
         eprintln!("burnbox-core: cleanup failed: {error}");
         return EXIT_SECURITY;
     }
@@ -1829,6 +1853,15 @@ where
     ] {
         environment.push(CString::new(entry).expect("static entry has no NUL"));
     }
+    // Glycin (GNOME image loader used by modern Firefox) spawns a sandboxed
+    // helper (bwrap/seccomp). BurnBox already provides the outer namespace +
+    // seccomp boundary; the nested sandbox's syscalls conflict with our filter
+    // and cause "Exiting due to channel error". Disable only Glycin's inner
+    // sandbox; BurnBox seccomp remains installed below before exec.
+    environment.push(
+        CString::new("GLYCIN_DISABLE_SANDBOX=i-know-the-risks")
+            .expect("static entry has no NUL"),
+    );
     environment
 }
 
@@ -1878,7 +1911,14 @@ fn exec_target(session: &Session, jail_active: bool) -> ! {
         let resolved = if !argument.starts_with('-') && Path::new(argument).is_relative() {
             let candidate = workspace.join(argument);
             if candidate.exists() {
-                candidate.to_string_lossy().into_owned()
+                let abs = candidate.to_string_lossy().into_owned();
+                // Firefox headless screenshot requires file:// for local paths.
+                let target_name = session.target.to_ascii_lowercase();
+                if target_name.contains("firefox") {
+                    format!("file://{abs}")
+                } else {
+                    abs
+                }
             } else {
                 argument.clone()
             }
@@ -1920,6 +1960,7 @@ fn cleanup_mounts(
     home_mounted: bool,
     proc_mounted: bool,
     x11_mounted: bool,
+    tmp_mounted: bool,
     jail_active: bool,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -1964,6 +2005,12 @@ fn cleanup_mounts(
         && let Err(error) = umount2(Path::new("/tmp/.X11-unix"), MntFlags::MNT_DETACH)
     {
         errors.push(format!("X11 socket unmount: {error}"));
+    }
+    if tmp_mounted
+        && !jail_active
+        && let Err(error) = umount2(Path::new("/tmp"), MntFlags::MNT_DETACH)
+    {
+        errors.push(format!("/tmp overlay unmount: {error}"));
     }
 
     if errors.is_empty() {
@@ -2175,6 +2222,30 @@ mod tests {
     }
 
     #[test]
+    fn environment_disables_glycin_inner_sandbox() {
+        let session = Session {
+            mode: "offline".to_string(),
+            ram_mb: 16,
+            target: "/usr/bin/firefox".to_string(),
+            target_args: vec!["file.pdf".to_string()],
+            copy_in: Vec::new(),
+            seccomp_strict: false,
+            fs_jail: false,
+            timeout_secs: 0,
+            mount_point: PathBuf::from("/dev/shm/burnbox-42"),
+        };
+        let environment = build_environment_from(&session, false, Vec::<(OsString, OsString)>::new());
+        assert!(
+            environment
+                .iter()
+                .any(|entry| entry.as_bytes() == b"GLYCIN_DISABLE_SANDBOX=i-know-the-risks"),
+            "Glycin inner sandbox must be disabled so BurnBox seccomp does not kill its helper"
+        );
+        // Outer BurnBox seccomp is still installed in exec_target() before execve.
+        assert!(!session.seccomp_strict, "test covers default (deny-list) mode");
+    }
+
+    #[test]
     fn fallback_cleanup_wipes_and_removes_workspace() {
         let root = std::env::temp_dir().join(format!("burnbox-fallback-test-{}", process::id()));
         fs::create_dir_all(&root).expect("create test workspace");
@@ -2191,7 +2262,7 @@ mod tests {
             mount_point: root.clone(),
         };
 
-        cleanup_mounts(&session, false, false, false, false, false).expect("fallback cleanup");
+        cleanup_mounts(&session, false, false, false, false, false, false).expect("fallback cleanup");
 
         assert!(!root.exists());
     }

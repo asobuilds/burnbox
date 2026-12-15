@@ -198,6 +198,31 @@ func handleOpen(args []string) error {
 		return err
 	}
 
+	// Screenshot artifacts: resolve to an absolute host path, ensure the parent
+	// dir exists/writable before launch, and log the resolved path for debugging.
+	if screenshotPath != "" {
+		absShot, err := filepath.Abs(screenshotPath)
+		if err != nil {
+			return fmt.Errorf("screenshot path: %w", err)
+		}
+		screenshotPath = absShot
+		shotDir := filepath.Dir(screenshotPath)
+		if err := os.MkdirAll(shotDir, 0o755); err != nil {
+			return fmt.Errorf("screenshot dir %s: %w", shotDir, err)
+		}
+		probe := filepath.Join(shotDir, ".burnbox-shot-probe")
+		if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+			return fmt.Errorf("screenshot dir %s not writable: %w", shotDir, err)
+		}
+		_ = os.Remove(probe)
+		fmt.Fprintf(os.Stderr, "burnbox: screenshot path: %s (dir: %s)\n", screenshotPath, shotDir)
+		// Rebuild args with the normalized absolute screenshot path.
+		cmdArgs, err = buildCoreArgs(target, mode, ram, copyInPaths, screenshotPath, findViewer)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Find burnbox-core binary using robust lookup:
 	// 1. Check PATH via exec.LookPath("burnbox-core")
 	// 2. Fallback to ~/.local/bin/burnbox-core
@@ -257,8 +282,14 @@ func handleOpen(args []string) error {
 		code := exitErr.ExitCode()
 		// Print the captured viewer/core stderr so the cause (seccomp kill,
 		// missing display, mount denial, ...) is visible.
-		if capturedStderr.Len() > 0 {
-			fmt.Fprintf(os.Stderr, "\n--- viewer/core stderr (exit %d) ---\n%s", code, capturedStderr.String())
+		stderrText := capturedStderr.String()
+		if stderrText != "" {
+			fmt.Fprintf(os.Stderr, "\n--- viewer/core stderr (exit %d) ---\n%s", code, stderrText)
+		}
+		if screenshotPath != "" {
+			if fi, serr := os.Stat(screenshotPath); serr != nil || fi.Size() == 0 {
+				return exitError{code: 1, msg: fmt.Sprintf("burnbox-core exited with status %d; screenshot missing/empty: %s (cmd: %s %s)\nstderr:\n%s", code, screenshotPath, corePath, strings.Join(cmdArgs, " "), stderrText)}
+			}
 		}
 		switch code {
 		case 0:
@@ -308,6 +339,27 @@ func handleOpen(args []string) error {
 	// Fallback if JSON parsing didn't find expected lines
 	if !hasStarted {
 		fmt.Println("BurnBox session started and completed")
+	}
+
+	// Screenshot postcondition (overlay mode writes to host path directly).
+	if screenshotPath != "" {
+		fi, err := os.Stat(screenshotPath)
+		if err != nil || fi.Size() == 0 {
+			stderrText := capturedStderr.String()
+			return exitError{code: 1, msg: fmt.Sprintf("screenshot missing/empty: %s (cmd: %s %s)\nstderr:\n%s", screenshotPath, corePath, strings.Join(cmdArgs, " "), stderrText)}
+		}
+		// PNG signature check for deterministic artifact validation.
+		f, err := os.Open(screenshotPath)
+		if err == nil {
+			hdr := make([]byte, 8)
+			n, _ := io.ReadFull(f, hdr)
+			_ = f.Close()
+			pngSig := []byte{137, 80, 78, 71, 13, 10, 26, 10}
+			if n < 8 || !bytes.Equal(hdr, pngSig) {
+				return exitError{code: 1, msg: fmt.Sprintf("screenshot not a PNG: %s", screenshotPath)}
+			}
+		}
+		fmt.Fprintf(os.Stderr, "burnbox: screenshot artifact ok: %s (%d bytes)\n", screenshotPath, fi.Size())
 	}
 
 	return nil
@@ -360,9 +412,15 @@ func buildCoreArgs(
 		return nil, fmt.Errorf("no suitable viewer found (firefox/chromium/xdg-open)")
 	}
 	// burnbox-core rewrites a relative staged basename to its absolute
-	// workspace path, so the viewer receives a real location.
+	// workspace path for viewers that need a file:// URL (Firefox screenshot).
+	// For generic viewers, pass the basename so it resolves via CWD inside the
+	// workspace regardless of rewriting behavior.
+	arg := basename
+	if classifyViewer(exe) == viewerFirefox && screenshotPath != "" {
+		arg = basename // core rewrites to file://<workspace>/basename
+	}
 	cmdArgs = append(cmdArgs, "--target", exe, "--")
-	cmdArgs = append(cmdArgs, viewerArgs(exe, basename, screenshotPath)...)
+	cmdArgs = append(cmdArgs, viewerArgs(exe, arg, screenshotPath)...)
 	return cmdArgs, nil
 }
 
@@ -398,7 +456,7 @@ func viewerArgs(viewer, target, screenshot string) []string {
 	case viewerFirefox:
 		args := []string{"--no-remote"}
 		if screenshot != "" {
-			args = append(args, "--headless", "--screenshot", screenshot)
+			args = append(args, "--headless", "--window-size=1280,800", "--screenshot", screenshot)
 		}
 		return append(args, target)
 	case viewerChrome:
@@ -614,11 +672,21 @@ func setupXephyrDisplay() (string, *exec.Cmd) {
 		return getHostDisplay(), nil
 	}
 
-	// Wait until the display socket exists and accepts connections before the
-	// viewer is launched.
+	// Confirm the display is actually usable. The sandbox reaches X only via the
+	// filesystem socket bind-mounted from /tmp/.X11-unix, so require that socket.
 	if waitForXSocket(xephyrSocketPath(num), 3*time.Second) {
-		// Xephyr started successfully; the caller stops it after the session.
-		return display, xephyrCmd
+		if path, err := exec.LookPath("xdpyinfo"); err == nil {
+			probe := exec.Command(path, "-display", display)
+			probe.Env = replaceEnv(os.Environ(), "DISPLAY", display)
+			var out bytes.Buffer
+			probe.Stdout = &out
+			probe.Stderr = &out
+			if err := probe.Run(); err == nil {
+				return display, xephyrCmd
+			}
+		} else {
+			return display, xephyrCmd
+		}
 	}
 
 	// Timeout: kill Xephyr, show its stderr, fall back to host DISPLAY.
