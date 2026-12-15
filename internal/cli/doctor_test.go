@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestIsDoctorAllPassed: the overall verdict is FAIL when any check fails.
@@ -64,5 +68,91 @@ func TestViewerResolutionStatus(t *testing.T) {
 func TestChildPIDInMissingTask(t *testing.T) {
 	if got := childPIDIn(t.TempDir(), 424242); got != 0 {
 		t.Fatalf("childPIDIn for a missing task = %d, want 0", got)
+	}
+}
+
+// burnboxWorkspaces snapshots the current /dev/shm/burnbox-* entries so a
+// test can assert that a probe leaves nothing new behind.
+func burnboxWorkspaces(t *testing.T) map[string]bool {
+	t.Helper()
+	entries := map[string]bool{}
+	matches, _ := filepath.Glob(filepath.Join("/dev/shm", "burnbox-*"))
+	for _, match := range matches {
+		entries[filepath.Base(match)] = true
+	}
+	return entries
+}
+
+func assertNoNewWorkspaces(t *testing.T, baseline map[string]bool, detail string) {
+	t.Helper()
+	for name := range burnboxWorkspaces(t) {
+		if !baseline[name] {
+			t.Errorf("probe leaked workspace /dev/shm/%s (detail: %s)", name, detail)
+		}
+	}
+}
+
+// TestNetnsProbeNeverLeaksWorkspace: the probe's fake core creates a
+// /dev/shm/burnbox-<pid> workspace and only removes it on SIGTERM (like the
+// real core's scrub). A SIGKILL-only teardown would leak it and fail here.
+func TestNetnsProbeNeverLeaksWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+mkdir -p "/dev/shm/burnbox-$$"
+echo "{\"status\": \"started\", \"pid\": $$, \"mount_point\": \"/dev/shm/burnbox-$$\"}"
+trap 'rm -rf "/dev/shm/burnbox-$$"; exit 1' TERM
+while :; do sleep 0.1; done
+`
+	if err := os.WriteFile(filepath.Join(dir, "burnbox-core"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseline := burnboxWorkspaces(t)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ok, detail := checkSlirpNetnsAccess()
+	if !ok {
+		t.Fatalf("probe reported a failure: %s", detail)
+	}
+	assertNoNewWorkspaces(t, baseline, detail)
+}
+
+// TestNetnsProbeWithRealCoreLeavesNoWorkspace runs the probe against the real
+// core (when built) and asserts the workspace is scrubbed before it returns.
+func TestNetnsProbeWithRealCoreLeavesNoWorkspace(t *testing.T) {
+	core := repoFile(t, filepath.Join("bin", "burnbox-core"))
+	if _, err := os.Stat(core); err != nil {
+		t.Skipf("SKIP: burnbox-core not built: %v", err)
+	}
+	baseline := burnboxWorkspaces(t)
+	t.Setenv("PATH", filepath.Dir(core)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ok, detail := checkSlirpNetnsAccess()
+	if !ok {
+		t.Fatalf("probe reported a failure: %s", detail)
+	}
+	assertNoNewWorkspaces(t, baseline, detail)
+}
+
+// TestProbeTeardownReportsSurvivingWorkspace: a core that ignores SIGTERM is
+// killed after the (shortened) timeout, and the surviving workspace is
+// reported as an error instead of being leaked silently.
+func TestProbeTeardownReportsSurvivingWorkspace(t *testing.T) {
+	cmd := exec.Command("sh", "-c", `trap "" TERM; sleep 30`)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	workspace := filepath.Join("/dev/shm", "burnbox-teardown-test")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(workspace)
+
+	old := probeCleanupTimeout
+	probeCleanupTimeout = 300 * time.Millisecond
+	defer func() { probeCleanupTimeout = old }()
+
+	err := stopProbeSession(cmd.Process, cmd.Wait, workspace)
+	if err == nil || !strings.Contains(err.Error(), workspace) {
+		t.Fatalf("expected a workspace-survival error naming %s, got %v", workspace, err)
 	}
 }

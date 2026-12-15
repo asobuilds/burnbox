@@ -1107,12 +1107,44 @@ func childPIDIn(procRoot string, parent int) int {
 	return 0
 }
 
+// probeCleanupTimeout bounds how long the doctor probe waits for a core to
+// scrub and exit after SIGTERM before escalating to SIGKILL. A variable so
+// tests can shorten it.
+var probeCleanupTimeout = 10 * time.Second
+
+// stopProbeSession tears a doctor probe down through the same path as a normal
+// session: SIGTERM lets burnbox-core scrub its RAM workspace and emit the
+// wiped line, then we wait and verify /dev/shm/burnbox-<pid> is gone. Only a
+// core that ignores SIGTERM is SIGKILLed, and a surviving workspace is
+// reported as an error instead of being leaked silently.
+func stopProbeSession(proc *os.Process, wait func() error, workspace string) error {
+	_ = proc.Signal(syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- wait() }()
+	select {
+	case <-done:
+	case <-time.After(probeCleanupTimeout):
+		_ = proc.Kill()
+		<-done
+	}
+	if _, err := os.Stat(workspace); err == nil {
+		return fmt.Errorf("workspace %s still present after probe teardown", workspace)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("cannot verify probe workspace removal (%s): %v", workspace, err)
+	}
+	return nil
+}
+
 // checkSlirpNetnsAccess spawns a short-lived sandbox and reports whether the
 // parent can open the supervisor's /proc/<pid>/ns/net (what slirp4netns needs
 // to setns). The "started" line is emitted before the uid/gid maps and the
 // dumpable handshake complete, so the netns path is polled until the
 // supervisor becomes dumpable or the deadline elapses.
-func checkSlirpNetnsAccess() (bool, string) {
+//
+// The probe session is always reaped and its /dev/shm/burnbox-<pid> workspace
+// scrubbed before returning; a failed teardown turns the check into an explicit
+// failure (never a silent leak).
+func checkSlirpNetnsAccess() (ok bool, detail string) {
 	core := resolveCorePath()
 	if _, err := os.Stat(core); err != nil {
 		return true, "SKIP: burnbox-core not found; cannot probe netns access"
@@ -1127,9 +1159,12 @@ func checkSlirpNetnsAccess() (bool, string) {
 	if err := cmd.Start(); err != nil {
 		return true, "SKIP: cannot start burnbox-core: " + err.Error()
 	}
+	workspace := filepath.Join(workspaceDir, fmt.Sprintf("burnbox-%d", cmd.Process.Pid))
 	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		if err := stopProbeSession(cmd.Process, cmd.Wait, workspace); err != nil {
+			ok = false
+			detail = fmt.Sprintf("probe cleanup FAILED: %v (remove %s manually)", err, workspace)
+		}
 	}()
 
 	startedPID, ok := readStartedPID(stdout, 5*time.Second)
