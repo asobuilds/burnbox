@@ -15,6 +15,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 BURNBOX_VERSION="1.0.2"
 
+# Deterministic viewer detection: an inherited BURNBOX_VIEWER could point at a
+# wrapper and change what the tests exercise. Honor it only on explicit opt-in.
+if [ "${BURNBOX_ACCEPTANCE_KEEP_VIEWER:-0}" != "1" ]; then
+    unset BURNBOX_VIEWER
+fi
+
 FAILURES=0
 TOTAL_TESTS=0
 SKIPS=0
@@ -32,6 +38,9 @@ BASELINE_LIST=$(mktemp)
 ls -d /dev/shm/burnbox-* 2>/dev/null > "$BASELINE_LIST" || true
 SHM_BEFORE_ALL=$(wc -l < "$BASELINE_LIST" || true)
 echo "Baseline: $SHM_BEFORE_ALL pre-existing burnbox-* entries in /dev/shm (left untouched)"
+# X lock/socket baseline: only leftovers created by this run are cleaned below.
+X_BASELINE=$(mktemp)
+ls /tmp/.X*-lock 2>/dev/null > "$X_BASELINE" || true
 echo ""
 
 # --- Verify binary exists ---
@@ -321,20 +330,35 @@ echo ""
 
 # --- Cleanup ---
 rm -f "$DUMMY_FILE" "$HTML_FILE" "$SECRET_FILE" "$SCREENSHOT" "$T2_SHOT"
-# Remove only workspaces this run created (those absent from the baseline).
+# Remove only workspaces this run created (those absent from the baseline) and
+# whose owner is no longer alive: a concurrent session that started after our
+# baseline must never be wiped by this script.
 CURRENT_LIST=$(mktemp)
 ls -d /dev/shm/burnbox-* 2>/dev/null > "$CURRENT_LIST" || true
 while IFS= read -r entry; do
     [ -n "$entry" ] || continue
     if ! grep -qxF "$entry" "$BASELINE_LIST"; then
+        owner="${entry##*/burnbox-}"
+        if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+            echo "⚠️  Cleanup note: leaving live concurrent workspace $entry (pid $owner running)"
+            continue
+        fi
         rm -rf "$entry" 2>/dev/null || true
     fi
 done < "$CURRENT_LIST"
 
-# Post-run cleanup assertions (no new leftovers).
-LEAKS_AFTER=$(comm -13 <(sort "$BASELINE_LIST") <(sort "$CURRENT_LIST") || true)
-if [ -n "$LEAKS_AFTER" ]; then
-    echo "❌ Cleanup FAILED: new /dev/shm/burnbox-* leftovers: $LEAKS_AFTER"
+# Post-run cleanup assertions (no new leftovers). Live concurrent sessions that
+# appeared after our baseline are not ours and are not counted as leaks.
+LEAKS_AFTER=""
+for entry in $(comm -13 <(sort "$BASELINE_LIST") <(sort "$CURRENT_LIST") || true); do
+    owner="${entry##*/burnbox-}"
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+        continue
+    fi
+    LEAKS_AFTER="$LEAKS_AFTER $entry"
+done
+if [ -n "${LEAKS_AFTER// /}" ]; then
+    echo "❌ Cleanup FAILED: new /dev/shm/burnbox-* leftovers:$LEAKS_AFTER"
     FAILURES=$((FAILURES + 1))
 fi
 if pgrep -af 'slirp4netns.*burnbox' >/dev/null 2>&1; then
@@ -342,15 +366,24 @@ if pgrep -af 'slirp4netns.*burnbox' >/dev/null 2>&1; then
     pgrep -af 'slirp4netns.*burnbox' || true
     FAILURES=$((FAILURES + 1))
 fi
-# Stale Xephyr locks with dead PIDs (best-effort, no sudo).
+# X locks created by this run (Xephyr/Xvfb) whose holder is dead: remove the
+# lock and socket so the display number is reusable. Pre-existing locks are
+# reported, never touched.
 for lock in /tmp/.X*-lock; do
     [ -e "$lock" ] || continue
+    if grep -qxF "$lock" "$X_BASELINE"; then
+        echo "ℹ️  Cleanup note: $lock predates this run - left untouched"
+        continue
+    fi
     pid=$(tr -d ' ' < "$lock" 2>/dev/null || true)
     if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-        echo "⚠️  Cleanup note: stale Xephyr lock $lock (pid $pid dead) - not owned by this run"
+        num="${lock#/tmp/.X}"
+        num="${num%-lock}"
+        rm -f "$lock" "/tmp/.X11-unix/X${num}"
+        echo "🧹 Removed this run's stale X lock $lock (pid $pid dead)"
     fi
 done
-rm -f "$BASELINE_LIST" "$CURRENT_LIST"
+rm -f "$BASELINE_LIST" "$CURRENT_LIST" "$X_BASELINE"
 
 # --- Final Summary ---
 echo "========================================="
