@@ -256,6 +256,56 @@ fn create_workspace(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// Re-attach the host X11 socket directory into the sandbox mount namespace.
+///
+/// A host Xephyr display listens on the filesystem socket
+/// `/tmp/.X11-unix/XNN` (and an abstract socket). The abstract socket is
+/// per-network-namespace, so from the sandbox's `CLONE_NEWNET` it is
+/// unreachable — the viewer must connect through the filesystem socket. But in
+/// a fresh mount namespace the host `/tmp` (a separate tmpfs) may present
+/// `/tmp/.X11-unix` as a disconnected dentry, making `connect(2)` fail with
+/// EACCES and the viewer unable to open the display. A read-only bind mount
+/// re-attaches the directory so the socket path resolves.
+///
+/// On host-policy (LSM) denial a warning is printed and `false` returned; the
+/// session continues and the viewer surfaces its own connection error.
+fn mount_x11_unix_dir() -> bool {
+    let dir = Path::new("/tmp/.X11-unix");
+    if !dir.is_dir() {
+        return false;
+    }
+    match mount::<str, Path, str, str>(
+        Some("/tmp/.X11-unix"),
+        dir,
+        None,
+        MsFlags::MS_BIND,
+        None,
+    ) {
+        Ok(()) => {
+            // Seal the bind read-only so the sandbox cannot alter host X11
+            // sockets; a denial here leaves the (still useful) rw bind in place.
+            let _ = mount::<str, Path, str, str>(
+                None,
+                dir,
+                None,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                None,
+            );
+            true
+        }
+        Err(Errno::EACCES) => {
+            eprintln!(
+                "burnbox-core: warning: /tmp/.X11-unix bind-mount denied by host policy; X11 display may be unreachable"
+            );
+            false
+        }
+        Err(error) => {
+            eprintln!("burnbox-core: warning: /tmp/.X11-unix bind-mount failed: {error}");
+            false
+        }
+    }
+}
+
 /// Shared parent-side scrub: overwrite every file with zeros, then remove the
 /// workspace directory. Used both on the normal exit path and on interruption.
 fn zeroize_and_remove_workspace(path: &Path) -> io::Result<()> {
@@ -1497,7 +1547,7 @@ fn run_sandbox(session: &Session) -> i32 {
                 }
                 Err(error) => {
                     eprintln!("burnbox-core: cannot hide host /home: {error}");
-                    let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false);
+                    let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false);
                     return EXIT_SECURITY;
                 }
             }
@@ -1505,14 +1555,14 @@ fn run_sandbox(session: &Session) -> i32 {
         Ok(_) => {
             eprintln!("burnbox-core: /home is not a directory; cannot hide host home");
             if ram_mounted {
-                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false);
+                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false);
                 return EXIT_SECURITY;
             }
         }
         Err(error) => {
             eprintln!("burnbox-core: cannot inspect /home: {error}");
             if ram_mounted {
-                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false);
+                let _ = cleanup_mounts(session, ram_mounted, home_mounted, false, false, false);
                 return EXIT_SECURITY;
             }
         }
@@ -1555,12 +1605,16 @@ fn run_sandbox(session: &Session) -> i32 {
         Err(error) => eprintln!("burnbox-core: warning: fresh /proc unavailable: {error}"),
     }
 
+    // Make a host X11 display (Xephyr on /tmp/.X11-unix) reachable from the
+    // viewer. Skipped under the jail: pivot_root hides the host /tmp anyway.
+    let x11_mounted = !session.fs_jail && mount_x11_unix_dir();
+
     // Stage host files after workspace/mount setup but before exec. Anything
     // placed here is inside the RAM workspace and will be scrubbed on exit.
     // It must happen before pivot_root, which hides all host paths.
     if let Err(error) = copy_in_files(session) {
         eprintln!("burnbox-core: copy-in failed: {error}");
-        let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, false);
+        let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, false);
         return EXIT_RUNTIME;
     }
 
@@ -1620,7 +1674,7 @@ fn run_sandbox(session: &Session) -> i32 {
         Ok(ForkResult::Parent { child }) => child,
         Err(error) => {
             eprintln!("burnbox-core: target fork failed: {error}");
-            let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, jail_active);
+            let _ = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, jail_active);
             if let Some(jail) = &jail {
                 jail.finish();
             }
@@ -1657,7 +1711,7 @@ fn run_sandbox(session: &Session) -> i32 {
         }
     }
 
-    if let Err(error) = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, jail_active) {
+    if let Err(error) = cleanup_mounts(session, ram_mounted, home_mounted, proc_mounted, x11_mounted, jail_active) {
         eprintln!("burnbox-core: cleanup failed: {error}");
         return EXIT_SECURITY;
     }
@@ -1865,6 +1919,7 @@ fn cleanup_mounts(
     ram_mounted: bool,
     home_mounted: bool,
     proc_mounted: bool,
+    x11_mounted: bool,
     jail_active: bool,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -1900,6 +1955,15 @@ fn cleanup_mounts(
         && let Err(error) = umount2(Path::new("/proc"), MntFlags::MNT_DETACH)
     {
         errors.push(format!("fresh /proc unmount: {error}"));
+    }
+    // The X11 socket bind mount lives on the host /tmp and is only meaningful
+    // outside the jail (pivot_root hides it). Detach it so no host mount
+    // survives the session.
+    if x11_mounted
+        && !jail_active
+        && let Err(error) = umount2(Path::new("/tmp/.X11-unix"), MntFlags::MNT_DETACH)
+    {
+        errors.push(format!("X11 socket unmount: {error}"));
     }
 
     if errors.is_empty() {
@@ -2127,7 +2191,7 @@ mod tests {
             mount_point: root.clone(),
         };
 
-        cleanup_mounts(&session, false, false, false, false).expect("fallback cleanup");
+        cleanup_mounts(&session, false, false, false, false, false).expect("fallback cleanup");
 
         assert!(!root.exists());
     }
