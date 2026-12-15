@@ -88,6 +88,9 @@ func sanitizeCoreEnv(env []string, display string) []string {
 	drop := map[string]bool{
 		"XAUTHORITY": true, "WAYLAND_DISPLAY": true, "XDG_SESSION_TYPE": true,
 		"GDK_BACKEND": true, "QT_QPA_PLATFORM": true, "DISPLAY": true,
+		// Host agent/session credentials; burnbox-core scrubs them too, but
+		// they must not even be inherited by the orchestrator's child.
+		"SSH_AUTH_SOCK": true, "DBUS_SESSION_BUS_ADDRESS": true, "GPG_AGENT_INFO": true,
 	}
 	out := make([]string, 0, len(env)+4)
 	for _, entry := range env {
@@ -231,7 +234,7 @@ func handleOpen(args []string) error {
 
 	// Set up display (Xephyr probe or host DISPLAY). Xephyr, when started, is
 	// stopped after the session so it never leaks.
-	display, xephyr := setupXephyrDisplay()
+	display, xephyr := setupXephyr()
 	if xephyr != nil {
 		pid := xephyr.Process.Pid
 		num, _ := strconv.Atoi(strings.TrimPrefix(display, ":"))
@@ -607,6 +610,12 @@ func abstractDisplayHeld(n int) bool {
 // instance and removes the lock/socket it created. Safe to call from a defer
 // and from a signal handler concurrently.
 func newXephyrStopper(cmd *exec.Cmd, num, pid int) func() {
+	return newXephyrStopperAt(cmd, xephyrLockPath(num), xephyrSocketPath(num), pid)
+}
+
+// newXephyrStopperAt is the injectable core of newXephyrStopper so the
+// lock-ownership guard is unit-testable against a temp directory.
+func newXephyrStopperAt(cmd *exec.Cmd, lockPath, socketPath string, pid int) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -616,10 +625,10 @@ func newXephyrStopper(cmd *exec.Cmd, num, pid int) func() {
 			}
 			// Remove the lock/socket only if they belong to this session's
 			// Xephyr (never a concurrent server's).
-			if data, err := os.ReadFile(xephyrLockPath(num)); err == nil &&
+			if data, err := os.ReadFile(lockPath); err == nil &&
 				strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
-				_ = os.Remove(xephyrLockPath(num))
-				_ = os.Remove(xephyrSocketPath(num))
+				_ = os.Remove(lockPath)
+				_ = os.Remove(socketPath)
 			}
 		})
 	}
@@ -640,6 +649,10 @@ func waitForXSocket(socketPath string, timeout time.Duration) bool {
 	}
 	return false
 }
+
+// setupXephyr is the package hook used by handleOpen; tests replace it to
+// avoid starting a real X server. It defaults to the real probe.
+var setupXephyr = setupXephyrDisplay
 
 // setupXephyrDisplay probes for Xephyr display isolation. It returns the
 // display to use and, when Xephyr was started, the process so the caller can
@@ -1020,13 +1033,21 @@ func checkSlirp4netnsAvailable() string {
 // xephyrLockStatus reports the state of the first candidate X display, so the
 // doctor output distinguishes a free display from a live or stale lock.
 func xephyrLockStatus() string {
+	return xephyrLockStatusFrom(xephyrLockPath, func(pid int) bool {
+		return syscall.Kill(pid, 0) == nil
+	})
+}
+
+// xephyrLockStatusFrom is the injectable core of xephyrLockStatus so the
+// free/live/stale classification is unit-testable without touching /tmp.
+func xephyrLockStatusFrom(lockPath func(int) string, pidAlive func(int) bool) string {
 	for n := 99; n < 132; n++ {
-		data, err := os.ReadFile(xephyrLockPath(n))
+		data, err := os.ReadFile(lockPath(n))
 		if err != nil {
 			return fmt.Sprintf("display :%d free", n)
 		}
 		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-		if pid > 0 && syscall.Kill(pid, 0) == nil {
+		if pid > 0 && pidAlive(pid) {
 			return fmt.Sprintf("display :%d held by live pid %d", n, pid)
 		}
 		return fmt.Sprintf("display :%d has a stale lock (pid %d not running)", n, pid)
@@ -1062,7 +1083,12 @@ func readStartedPID(r io.Reader, timeout time.Duration) (int, bool) {
 
 // childPID returns the first child of parent, or 0.
 func childPID(parent int) int {
-	taskDir := fmt.Sprintf("/proc/%d/task", parent)
+	return childPIDIn("/proc", parent)
+}
+
+// childPIDIn is childPID with the procfs root injected for tests.
+func childPIDIn(procRoot string, parent int) int {
+	taskDir := filepath.Join(procRoot, strconv.Itoa(parent), "task")
 	entries, err := os.ReadDir(taskDir)
 	if err != nil {
 		return 0

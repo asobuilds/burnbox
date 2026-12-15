@@ -62,7 +62,12 @@ func processAlive(pid int) bool {
 // /proc/<pid>/exe is unreadable (permissions) it returns false rather than
 // risking signalling an unrelated process.
 func isBurnboxCore(pid int) bool {
-	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	return isBurnboxCoreIn("/proc", pid)
+}
+
+// isBurnboxCoreIn is isBurnboxCore with the procfs root injected for tests.
+func isBurnboxCoreIn(procRoot string, pid int) bool {
+	exe, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe"))
 	if err != nil {
 		return false
 	}
@@ -88,13 +93,17 @@ func handleList(_ []string) error {
 
 	fmt.Println("Active BurnBox sessions:")
 	for _, s := range sessions {
-		state := "active"
-		if !processAlive(s.PID) {
-			state = "stale"
-		}
-		fmt.Printf("  PID %d  %s  [%s]\n", s.PID, s.Path, state)
+		fmt.Printf("  PID %d  %s  [%s]\n", s.PID, s.Path, sessionState(s.PID))
 	}
 	return nil
+}
+
+// sessionState classifies a workspace owner as active or stale.
+func sessionState(pid int) string {
+	if processAlive(pid) {
+		return "active"
+	}
+	return "stale"
 }
 
 // parseSessionID accepts a numeric PID, a workspace name (burnbox-1234), or a
@@ -132,10 +141,32 @@ func handleKill(args []string) error {
 		return err
 	}
 
-	sessions, err := scanWorkspaces(workspaceDir)
+	// Refuse stale or recycled PIDs before signalling (see validateKillTarget).
+	if err := validateKillTarget(workspaceDir, pid, isBurnboxCore); err != nil {
+		return err
+	}
+
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return fmt.Errorf("cannot find orchestrator PID %d: %w", pid, err)
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		return fmt.Errorf("cannot signal orchestrator PID %d: %w", pid, err)
+	}
+	fmt.Printf("Sent SIGTERM to BurnBox orchestrator PID %d; safe scrub in progress.\n", pid)
+	return nil
+}
+
+// validateKillTarget refuses to signal unless pid owns a live workspace there.
+// The workspace directory can outlive its owner and the PID may be recycled by
+// an unrelated program, so a live PID is only accepted when isCore(pid) still
+// reports a burnbox-core executable. root and isCore are injected for tests.
+func validateKillTarget(root string, pid int, isCore func(int) bool) error {
+	sessions, err := scanWorkspaces(root)
 	if err != nil {
 		return fmt.Errorf("cannot list BurnBox sessions: %w", err)
 	}
+	workspacePath := filepath.Join(root, fmt.Sprintf("burnbox-%d", pid))
 	found := false
 	for _, s := range sessions {
 		if s.PID == pid {
@@ -147,22 +178,13 @@ func handleKill(args []string) error {
 		return fmt.Errorf("no active BurnBox session with PID %d (run 'burnbox list')", pid)
 	}
 	if !processAlive(pid) {
-		return fmt.Errorf("BurnBox session PID %d is stale; workspace %s needs manual cleanup", pid, filepath.Join(workspaceDir, fmt.Sprintf("burnbox-%d", pid)))
+		return fmt.Errorf("BurnBox session PID %d is stale; workspace %s needs manual cleanup", pid, workspacePath)
 	}
 	// Guard against PID reuse: the workspace directory can outlive the original
 	// process, and the PID may since belong to an unrelated program. Only
 	// signal a PID that is still a burnbox-core executable.
-	if !isBurnboxCore(pid) {
-		return fmt.Errorf("PID %d is no longer a burnbox-core process (stale workspace %s); refusing to signal", pid, filepath.Join(workspaceDir, fmt.Sprintf("burnbox-%d", pid)))
+	if !isCore(pid) {
+		return fmt.Errorf("PID %d is no longer a burnbox-core process (stale workspace %s); refusing to signal", pid, workspacePath)
 	}
-
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return fmt.Errorf("cannot find orchestrator PID %d: %w", pid, err)
-	}
-	if err := proc.Signal(syscall.SIGTERM); err != nil {
-		return fmt.Errorf("cannot signal orchestrator PID %d: %w", pid, err)
-	}
-	fmt.Printf("Sent SIGTERM to BurnBox orchestrator PID %d; safe scrub in progress.\n", pid)
 	return nil
 }

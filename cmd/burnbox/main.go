@@ -77,6 +77,15 @@ func doctorMain() int {
 	return 0
 }
 
+// signalExitCode maps a forwarded termination signal to the conventional
+// shell exit status (128+signal number).
+func signalExitCode(sig os.Signal) int {
+	if sig == syscall.SIGTERM {
+		return 143
+	}
+	return 130
+}
+
 func main() {
 	// Print version and exit
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
@@ -106,17 +115,10 @@ func main() {
 	go func() {
 		for sig := range sigChan {
 			if cli.ForwardSignal(sig) {
-				if sig == syscall.SIGTERM {
-					interrupted.Store(143)
-				} else {
-					interrupted.Store(130)
-				}
+				interrupted.Store(int32(signalExitCode(sig)))
 			} else {
 				// Nothing running to forward to: report the conventional code.
-				if sig == syscall.SIGTERM {
-					os.Exit(143)
-				}
-				os.Exit(130)
+				os.Exit(signalExitCode(sig))
 			}
 		}
 	}()
