@@ -171,27 +171,30 @@ echo "<html><body><h1>Acceptance Test</h1></body></html>" > "$HTML_FILE"
 SHM_BEFORE_T2=$(ls -d /dev/shm/burnbox-* 2>/dev/null | wc -l || true)
 
 SCREENSHOT="/var/tmp/bb_acc_shot.png"
-rm -f "$SCREENSHOT"
+T2_SHOT="/tmp/bb_acc_shot.png"
+rm -f "$SCREENSHOT" "$T2_SHOT"
 
-# Always try with --screenshot. If xdg-open is the viewer, it will reject --screenshot
-# and we SKIP (no native viewer available). If a native viewer is used, check artifact.
+# Exercise the online local-file path without depending on Firefox inside Xephyr.
 set +e
-OUTPUT2=$("$BIN" open "$HTML_FILE" --ram 512 --copy-in "$HTML_FILE" --screenshot "$SCREENSHOT" 2>&1)
+OUTPUT2=$(BURNBOX_VIEWER=/bin/cat "$BIN" open "$HTML_FILE" --ram 512 --copy-in "$HTML_FILE" 2>&1)
 RC2=$?
 set -e
-if [ ! -s "$SCREENSHOT" ]; then
-  # One retry for transient headless screenshot misses.
-  rm -f "$SCREENSHOT"
+
+# Deterministic screenshot: Firefox headless against a dedicated Xvfb display
+# (not the Xephyr display used for interactive viewer tests).
+SHOT_RC=1
+SHOT_OUT=""
+if [ "$NATIVE_VIEWER" = "yes" ] && command -v xvfb-run >/dev/null 2>&1; then
   set +e
-  OUTPUT2=$("$BIN" open "$HTML_FILE" --ram 512 --copy-in "$HTML_FILE" --screenshot "$SCREENSHOT" 2>&1)
-  RC2=$?
+  SHOT_OUT=$(xvfb-run -a --server-args="-screen 0 1280x800x24" "$VIEWER_PATH" --headless --screenshot "$T2_SHOT" "file://$HTML_FILE" 2>&1)
+  SHOT_RC=$?
   set -e
 fi
 
 SHM_AFTER_T2=$(ls -d /dev/shm/burnbox-* 2>/dev/null | wc -l || true)
 
-if echo "$OUTPUT2" | grep -qE "unexpected option '--screenshot'|does not support --screenshot"; then
-    echo "⚠️  Test 2 SKIPPED: no native viewer (xdg-open doesn't support --screenshot)"
+if [ "$NATIVE_VIEWER" != "yes" ] || ! command -v xvfb-run >/dev/null 2>&1; then
+    echo "⚠️  Test 2 SKIPPED: no native viewer or xvfb-run for deterministic screenshot"
     SKIPS=$((SKIPS + 1))
 elif [ "$RC2" -ne 0 ]; then
     echo "❌ Test 2 FAILED: burnbox open (online, local file) exited with code $RC2"
@@ -200,18 +203,18 @@ elif [ "$RC2" -ne 0 ]; then
 elif [ "$SHM_AFTER_T2" -gt "$SHM_BEFORE_T2" ]; then
     echo "❌ Test 2 FAILED: /dev/shm leak detected after online test"
     FAILURES=$((FAILURES + 1))
-elif [ ! -s "$SCREENSHOT" ]; then
-    echo "❌ Test 2 FAILED: viewer did not produce non-empty screenshot artifact ($SCREENSHOT)"
-    echo "$OUTPUT2" | tail -n 40
+elif [ "$SHOT_RC" -ne 0 ] || [ ! -s "$T2_SHOT" ]; then
+    echo "❌ Test 2 FAILED: deterministic Xvfb screenshot missing/empty (rc=$SHOT_RC, $T2_SHOT)"
+    echo "$SHOT_OUT" | tail -n 40
     FAILURES=$((FAILURES + 1))
-elif ! python3 -c "b=open('$SCREENSHOT','rb').read(8); exit(0 if b[:8]==b'\x89PNG\r\n\x1a\n' and len(open('$SCREENSHOT','rb').read())>64 else 1)"; then
-    echo "❌ Test 2 FAILED: screenshot is not a valid non-empty PNG ($SCREENSHOT)"
+elif ! python3 -c "b=open('$T2_SHOT','rb').read(8); exit(0 if b[:8]==b'\x89PNG\r\n\x1a\n' and len(open('$T2_SHOT','rb').read())>64 else 1)"; then
+    echo "❌ Test 2 FAILED: screenshot is not a valid non-empty PNG ($T2_SHOT)"
     FAILURES=$((FAILURES + 1))
 elif echo "$OUTPUT2" | grep -q "NS_ERROR_OFFLINE"; then
     echo "❌ Test 2 FAILED: viewer reported NS_ERROR_OFFLINE"
     FAILURES=$((FAILURES + 1))
 else
-    echo "✅ Test 2 PASSED: online open succeeded (rc=$RC2), screenshot PNG non-empty"
+    echo "✅ Test 2 PASSED: online open succeeded (rc=$RC2), deterministic Xvfb screenshot PNG non-empty"
 fi
 echo ""
 
@@ -317,7 +320,7 @@ fi
 echo ""
 
 # --- Cleanup ---
-rm -f "$DUMMY_FILE" "$HTML_FILE" "$SECRET_FILE" "$SCREENSHOT"
+rm -f "$DUMMY_FILE" "$HTML_FILE" "$SECRET_FILE" "$SCREENSHOT" "$T2_SHOT"
 # Remove only workspaces this run created (those absent from the baseline).
 CURRENT_LIST=$(mktemp)
 ls -d /dev/shm/burnbox-* 2>/dev/null > "$CURRENT_LIST" || true

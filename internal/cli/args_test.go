@@ -159,9 +159,9 @@ func TestExitErrorCarriesCode(t *testing.T) {
 }
 
 func TestViewerArgsScreenshotOrdering(t *testing.T) {
-	// Firefox: --headless --screenshot <path> <url> (screenshot before URL).
+	// Firefox: --headless --window-size=<size> --screenshot <path> <url> (screenshot before URL).
 	ff := strings.Join(viewerArgs("/usr/lib/firefox/firefox", "https://e.com", "/tmp/s.png"), " ")
-	if !strings.Contains(ff, "--headless --screenshot /tmp/s.png https://e.com") {
+	if !strings.Contains(ff, "--headless --window-size=1280,800 --screenshot /tmp/s.png https://e.com") {
 		t.Fatalf("firefox screenshot ordering wrong: %s", ff)
 	}
 
