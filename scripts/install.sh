@@ -32,5 +32,25 @@ xdg-mime default burnbox.desktop "$MIME_TYPES" 2>/dev/null || true
 # Update desktop database
 update-desktop-database "$HOME/.local/share/applications/" 2>/dev/null || true
 
+# Optional AppArmor profile. The sandbox needs attach_disconnected to open
+# nsfs handles (/proc/<pid>/ns/net) and reach the X11 socket directory.
+# Loading a profile requires root; stay zero-sudo when that is not available.
+APPARMOR_PROFILE="packaging/apparmor/burnbox-core"
+if [ -f "$APPARMOR_PROFILE" ] && command -v apparmor_parser >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ]; then
+        install -m 0644 "$APPARMOR_PROFILE" /etc/apparmor.d/burnbox-core
+        apparmor_parser -r /etc/apparmor.d/burnbox-core
+        echo "Installed and reloaded the AppArmor profile."
+    elif sudo -n true 2>/dev/null; then
+        sudo install -m 0644 "$APPARMOR_PROFILE" /etc/apparmor.d/burnbox-core
+        sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
+        echo "Installed and reloaded the AppArmor profile (via sudo)."
+    else
+        echo "Note: for full namespace/X11 access, install the AppArmor profile as root:"
+        echo "  sudo install -m 0644 $APPARMOR_PROFILE /etc/apparmor.d/burnbox-core"
+        echo "  sudo apparmor_parser -r /etc/apparmor.d/burnbox-core"
+    fi
+fi
+
 echo "BurnBox installed to ~/.local/bin and registered as a safe 'Open With' handler."
 echo "💡 Recommendation: Run 'burnbox doctor' to verify your host setup is suitable for sandboxing."

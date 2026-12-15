@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -207,16 +210,17 @@ func handleOpen(args []string) error {
 	if xephyr != nil {
 		pid := xephyr.Process.Pid
 		num, _ := strconv.Atoi(strings.TrimPrefix(display, ":"))
-		defer func() {
-			_ = xephyr.Process.Kill()
-			_, _ = xephyr.Process.Wait()
-			// Remove the lock/socket only if they belong to this session's
-			// Xephyr (never a concurrent server's).
-			if data, err := os.ReadFile(xephyrLockPath(num)); err == nil &&
-				strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
-				_ = os.Remove(xephyrLockPath(num))
-				_ = os.Remove(xephyrSocketPath(num))
-			}
+		stopXephyr := newXephyrStopper(xephyr, num, pid)
+		// Guarantee Xephyr stops on every return path (success, failure, panic).
+		defer stopXephyr()
+		// Also run on SIGINT/SIGTERM: main forwards the signal to the core, but
+		// if no core is running yet it exits immediately and skips defers.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+		go func() {
+			<-sigCh
+			stopXephyr()
 		}()
 	}
 	coreCmd := exec.Command(corePath, cmdArgs...)
@@ -231,7 +235,11 @@ func handleOpen(args []string) error {
 	// sandbox session and duplicate the JSON status lines.
 	var buf bytes.Buffer
 	coreCmd.Stdout = io.MultiWriter(os.Stdout, &buf)
-	coreCmd.Stderr = os.Stderr
+	// Tee stderr: stream it live, but also capture it (it carries the in-sandbox
+	// viewer's stderr, since the target's stdout/stderr are redirected onto the
+	// core's stderr) so a failure can be summarized below.
+	var capturedStderr bytes.Buffer
+	coreCmd.Stderr = io.MultiWriter(os.Stderr, &capturedStderr)
 	if err := coreCmd.Start(); err != nil {
 		return err
 	}
@@ -247,6 +255,11 @@ func handleOpen(args []string) error {
 		// seccomp). Map its exit status onto the AGREEMENT contract instead of
 		// pretending success. 0 stays clean, 2/3 pass through, else runtime(1).
 		code := exitErr.ExitCode()
+		// Print the captured viewer/core stderr so the cause (seccomp kill,
+		// missing display, mount denial, ...) is visible.
+		if capturedStderr.Len() > 0 {
+			fmt.Fprintf(os.Stderr, "\n--- viewer/core stderr (exit %d) ---\n%s", code, capturedStderr.String())
+		}
 		switch code {
 		case 0:
 			return nil
@@ -494,10 +507,15 @@ func xephyrSocketPath(n int) string { return fmt.Sprintf("/tmp/.X11-unix/X%d", n
 // chooseXephyrDisplay returns the first free display number >= base.
 //
 // A lock file held by a dead process is stale: the lock and socket are removed
-// and the display reused. A lock held by a live process is skipped. The
-// functions are injected so the stale-lock recovery is unit-testable.
-func chooseXephyrDisplay(base int, lockPath, socketPath func(int) string, pidAlive func(int) bool) int {
+// and the display reused. A lock held by a live process is skipped. A display
+// whose abstract-namespace socket is still held is also skipped: the abstract
+// socket is invisible in the filesystem, so the lock file alone would miss it.
+// The functions are injected so the selection is unit-testable.
+func chooseXephyrDisplay(base int, lockPath, socketPath func(int) string, pidAlive func(int) bool, abstractHeld func(int) bool) int {
 	for n := base; n < base+32; n++ {
+		if abstractHeld != nil && abstractHeld(n) {
+			continue // abstract holder present even without a lock file
+		}
 		data, err := os.ReadFile(lockPath(n))
 		if err != nil {
 			return n // no lock: free
@@ -512,6 +530,41 @@ func chooseXephyrDisplay(base int, lockPath, socketPath func(int) string, pidAli
 		return n
 	}
 	return base
+}
+
+// abstractDisplayHeld reports whether the abstract-namespace X11 socket for
+// display :n is bound. The abstract socket lives outside the filesystem, so a
+// bind probe (EADDRINUSE means held) is the only reliable check.
+func abstractDisplayHeld(n int) bool {
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return false
+	}
+	defer syscall.Close(fd)
+	name := fmt.Sprintf("@/tmp/.X11-unix/X%d", n)
+	return errors.Is(syscall.Bind(fd, &syscall.SockaddrUnix{Name: name}), syscall.EADDRINUSE)
+}
+
+// newXephyrStopper returns an idempotent cleanup that terminates a Xephyr
+// instance and removes the lock/socket it created. Safe to call from a defer
+// and from a signal handler concurrently.
+func newXephyrStopper(cmd *exec.Cmd, num, pid int) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if cmd != nil && cmd.Process != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+			// Remove the lock/socket only if they belong to this session's
+			// Xephyr (never a concurrent server's).
+			if data, err := os.ReadFile(xephyrLockPath(num)); err == nil &&
+				strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
+				_ = os.Remove(xephyrLockPath(num))
+				_ = os.Remove(xephyrSocketPath(num))
+			}
+		})
+	}
 }
 
 // waitForXSocket waits until the X display socket exists and accepts a
@@ -543,9 +596,11 @@ func setupXephyrDisplay() (string, *exec.Cmd) {
 	}
 
 	// Recover from a stale :99 lock (killed Xephyr) or pick the next free one.
+	// The abstract-namespace socket is probed too: a display can be held
+	// without any lock file.
 	num := chooseXephyrDisplay(99, xephyrLockPath, xephyrSocketPath, func(pid int) bool {
 		return syscall.Kill(pid, 0) == nil
-	})
+	}, abstractDisplayHeld)
 	display := fmt.Sprintf(":%d", num)
 
 	// Capture Xephyr's stderr so a failure reports the real reason instead of

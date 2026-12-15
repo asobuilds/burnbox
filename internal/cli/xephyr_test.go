@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -13,7 +14,7 @@ func TestChooseXephyrDisplayFreeWhenNoLock(t *testing.T) {
 	dir := t.TempDir()
 	lock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)+"-lock") }
 	sock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)) }
-	if got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false }); got != 99 {
+	if got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false }, nil); got != 99 {
 		t.Fatalf("expected free display 99, got %d", got)
 	}
 }
@@ -31,7 +32,7 @@ func TestChooseXephyrDisplayRecoversStaleLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false })
+	got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false }, nil)
 	if got != 99 {
 		t.Fatalf("stale display should be reused: got %d", got)
 	}
@@ -51,7 +52,7 @@ func TestChooseXephyrDisplaySkipsLiveHolder(t *testing.T) {
 	if err := os.WriteFile(lock(99), []byte("42\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := chooseXephyrDisplay(99, lock, sock, func(pid int) bool { return pid == 42 })
+	got := chooseXephyrDisplay(99, lock, sock, func(pid int) bool { return pid == 42 }, nil)
 	if got != 100 {
 		t.Fatalf("live holder on :99 must be skipped: got %d", got)
 	}
@@ -82,5 +83,38 @@ func TestWaitForXSocketAcceptsConnections(t *testing.T) {
 	defer listener.Close()
 	if !waitForXSocket(socketPath, 2*time.Second) {
 		t.Fatal("expected the listening socket to be detected")
+	}
+}
+
+func TestChooseXephyrDisplaySkipsAbstractHolder(t *testing.T) {
+	dir := t.TempDir()
+	lock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)+"-lock") }
+	sock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)) }
+
+	// :99 is held in the abstract namespace with no lock file on disk.
+	held := func(n int) bool { return n == 99 }
+	got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false }, held)
+	if got != 100 {
+		t.Fatalf("abstract holder on :99 must be skipped: got %d", got)
+	}
+}
+
+func TestAbstractDisplayHeldProbe(t *testing.T) {
+	// A display number very unlikely to be in use is free; a bound abstract
+	// socket is detected as held. Bind directly so the probe sees it.
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Skipf("cannot create unix socket: %v", err)
+	}
+	defer syscall.Close(fd)
+	const n = 129
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: "@/tmp/.X11-unix/X" + strconv.Itoa(n)}); err != nil {
+		t.Skipf("cannot bind abstract socket: %v", err)
+	}
+	if !abstractDisplayHeld(n) {
+		t.Fatalf("bound abstract socket on :%d should be detected as held", n)
+	}
+	if abstractDisplayHeld(130) {
+		t.Fatalf("unbound abstract socket on :130 should be free")
 	}
 }

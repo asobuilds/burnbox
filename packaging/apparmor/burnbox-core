@@ -1,0 +1,31 @@
+# AppArmor profile for the BurnBox sandbox core.
+#
+# attach_disconnected is required because the namespace handles the sandbox
+# uses (nsfs: /proc/<pid>/ns/net, /proc/<pid>/ns/user) live on an internal
+# mount that is not attached to the process root. Without it, opening them
+# fails with EACCES ("Failed name lookup - disconnected path") even when the
+# profile is in complain mode. The X11 socket directory is re-attached by a
+# bind mount inside the sandbox, but nsfs cannot be.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile burnbox-core /home/*/.local/bin/burnbox-core flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain) {
+  # Namespace and mount operations the sandbox performs.
+  userns,
+  mount,
+  remount,
+  umount,
+  pivot_root,
+  capability,
+
+  # Namespace handles: the supervisor opens its own netns/userns and the
+  # parent opens the supervisor's; both must be readable.
+  /proc/*/ns/* r,
+  /proc/*/task/*/ns/* r,
+
+  # Xephyr display isolation: allow connecting to the X11 display socket.
+  unix,
+  /tmp/.X11-unix/* rw,
+
+  file,
+}
