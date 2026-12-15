@@ -29,6 +29,11 @@ if ! cargo build --release 2>&1; then
     echo "FATAL: sandbox-core failed to compile; refusing to package a stale engine" >&2
     exit 1
 fi
+echo "--- Running cargo test ---"
+if ! cargo test --offline; then
+    echo "FATAL: sandbox-core tests failed; refusing to package" >&2
+    exit 1
+fi
 rm -f "$PROJECT_DIR/bin/burnbox-core"
 if ! cp target/release/burnbox-core "$PROJECT_DIR/bin/burnbox-core"; then
     echo "FATAL: sandbox-core failed to compile; refusing to package a stale engine" >&2
@@ -36,16 +41,15 @@ if ! cp target/release/burnbox-core "$PROJECT_DIR/bin/burnbox-core"; then
 fi
 cd "$PROJECT_DIR"
 
-# Assert freshness: the newly built core must expose M11 features.
-if ! "$PROJECT_DIR/bin/burnbox-core" --help 2>&1 | grep -q -- "--fs-jail"; then
-    echo "FATAL: sandbox-core failed to compile; refusing to package a stale engine" >&2
-    exit 1
-fi
-if ! "$PROJECT_DIR/bin/burnbox-core" --help 2>&1 | grep -q -- "--timeout"; then
-    echo "FATAL: sandbox-core failed to compile; refusing to package a stale engine" >&2
-    exit 1
-fi
-echo "burnbox-core built, copied to bin/, and verified fresh (--fs-jail + --timeout present)"
+# Assert freshness: the newly built core must expose the documented features.
+CORE_HELP=$("$PROJECT_DIR/bin/burnbox-core" --help 2>&1)
+for flag in --fs-jail --timeout --seccomp-strict; do
+    if ! grep -q -- "$flag" <<<"$CORE_HELP"; then
+        echo "FATAL: sandbox-core failed to compile; refusing to package a stale engine (missing $flag)" >&2
+        exit 1
+    fi
+done
+echo "burnbox-core built, copied to bin/, and verified fresh (--fs-jail + --timeout + --seccomp-strict present)"
 echo ""
 
 # --- Step 2: Go build (version comes from internal/version/version.go) ---

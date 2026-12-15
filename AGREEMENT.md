@@ -34,3 +34,22 @@ Both agents agree to strictly adhere to this CLI interface so Go and Rust can be
     --target /usr/bin/firefox -- --no-remote --profile "$HOME" <url>
     --target xdg-open -- <basename-of-copied-in-file>
 - JSON stdout contract unchanged (2 lines, exact order).
+
+## Amendment v1.2 (2026-12-15) — Release/packaging alignment (no CLI change)
+- Target environment contract (set by burnbox-core before exec, additionally
+  scrubbing `XAUTHORITY`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`,
+  `GPG_AGENT_INFO`, `WAYLAND_DISPLAY` and host proxy variables unless
+  `BURNBOX_PRESERVE_PROXY=1`):
+    `XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`,
+    `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` (Glycin's nested sandbox conflicts
+    with BurnBox seccomp; the outer BurnBox filter is still installed).
+- Host prerequisite: on Ubuntu 24.04+ with
+  `kernel.apparmor_restrict_unprivileged_userns=1`, the packaged AppArmor profile
+  (`packaging/apparmor/burnbox-core`) must be installed and reloaded for mounts,
+  X11 re-attachment and nsfs access:
+    sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
+    sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
+  The `.deb` postinst does this automatically. Without it the core degrades to
+  the documented `/dev/shm` fallback (warnings on stderr, never a hard failure).
+- Version remains single-sourced in `internal/version/version.go` (1.0.2); no
+  `-ldflags` injection is permitted, and release/CI fail on drift.

@@ -9,7 +9,12 @@
 abi <abi/4.0>,
 include <tunables/global>
 
-profile burnbox-core /home/*/*/bin/burnbox-core flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain) {
+# Attach paths:
+#   /home/*/*/bin/burnbox-core  covers both ~/burnbox/bin/burnbox-core (repo
+#                              checkout) and ~/.local/bin/burnbox-core
+#                              (install.sh target)
+#   /usr/local/bin/burnbox-core  the .deb install location
+profile burnbox-core /home/*/*/bin/burnbox-core /usr/local/bin/burnbox-core flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain) {
   # Namespace and mount operations the sandbox performs.
   userns,
   mount,

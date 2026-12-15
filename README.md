@@ -69,6 +69,10 @@ All diagnostics go to stderr. Exit codes are `0` clean, `1` runtime error, `2` n
 4. Online sessions attach `slirp4netns` for user-mode TCP/IP when available; offline sessions assert that only loopback is visible.
 5. Teardown — whether normal, signal-driven (`SIGTERM`/`SIGINT`/`SIGHUP`/`SIGPIPE` via a self-pipe) or a wall-clock timeout owned by the parent — stops the network, zeroizes every file, removes the workspace, emits `wiped` and exits with the mapped code.
 
+### Glycin and sandboxed Firefox
+
+Modern Firefox loads images through Glycin (the GNOME image loader), which spawns its own sandboxed helper (`bwrap`/seccomp). That nested sandbox conflicts with BurnBox's outer seccomp filter and Firefox exits with `Exiting due to channel error`. BurnBox therefore exports `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` to the viewer: only Glycin's inner sandbox is disabled, while BurnBox's namespace and seccomp boundary remains installed before `execve`. The variable name deliberately spells out the trade-off.
+
 ### Release and verification method
 
 `scripts/release.sh` is the single no-sudo pipeline: derive the version from `internal/version/version.go`; build and publish `burnbox-core`; assert fresh core flags (`--fs-jail`, `--timeout`); build the Go binary and enforce a binary-versus-source version-drift kill-switch; run `go test ./...`; package `.deb` and `.tar.gz` with dynamic `dpkg --print-architecture`; generate `release/SHA256SUMS`; and run `burnbox doctor` as an advisory check. GitHub Actions validates the matrix `ubuntu-22.04`/`ubuntu-24.04` × `amd64`/`arm64` on native arm64 runners.
@@ -110,7 +114,16 @@ mkdir burnbox && tar -xzf burnbox_1.0.2_amd64.tar.gz -C burnbox
 cd burnbox && ./install.sh
 ```
 
-The tarball and `.deb` both contain `bin/burnbox` (Go) and `bin/burnbox-core` (Rust). `install.sh` copies them into `~/.local/bin`, registers the desktop entry and sets BurnBox as the default handler for PDF, ZIP, HTML, DOCX, `x-scheme-handler/http` and `x-scheme-handler/https`; no `sudo` is required. `release/SHA256SUMS` provides hashes for verifying downloaded artifacts.
+The tarball and `.deb` both contain `bin/burnbox` (Go) and `bin/burnbox-core` (Rust), plus the AppArmor profile (`packaging/apparmor/burnbox-core`; `/etc/apparmor.d/burnbox-core` in the `.deb`). `install.sh` copies them into `~/.local/bin`, registers the desktop entry and sets BurnBox as the default handler for PDF, ZIP, HTML, DOCX, `x-scheme-handler/http` and `x-scheme-handler/https`; no `sudo` is required. `release/SHA256SUMS` provides hashes for verifying downloaded artifacts.
+
+**AppArmor on Ubuntu 24.04+.** Ubuntu confines unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`), which denies the sandbox's mounts and makes BurnBox fall back to `/dev/shm` without X11 re-attachment. Install and reload the shipped profile once (the `.deb` does this in its post-install script; for the tarball run it manually):
+
+```bash
+sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
+sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
+```
+
+The profile attaches to `/home/*/*/bin/burnbox-core` (covering both `~/burnbox/bin` and `~/.local/bin`) and to `/usr/local/bin/burnbox-core` (the `.deb` location). `burnbox doctor` reports whether the userns/mount path works on the host.
 
 ### Command-line usage
 
@@ -131,6 +144,8 @@ burnbox open https://example.com --online
 ```
 
 `--offline`/`-o` and `--online` select the mode; `--ram`/`-r` sets the workspace size in MiB; `--copy-in` is repeatable; `--screenshot` requests a viewer screenshot artifact. Advanced core flags are available on `burnbox-core` directly: `--fs-jail`, `--seccomp-strict` and `--timeout <SECS>`.
+
+`--screenshot` is validated as a real artifact, not just an exit code: the path is resolved to an absolute host path, its directory is created and probed for writability, and the produced file must be a non-empty PNG. In headless tests the screenshot is rendered by Firefox against a dedicated `Xvfb` display; in normal use (overlay mode) the viewer writes to the host-visible path you passed, while the session's other files stay inside the RAM workspace.
 
 ### Session management
 

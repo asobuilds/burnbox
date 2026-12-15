@@ -13,7 +13,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-BURNBOX_VERSION="1.0.2"
+# Single source of truth; the fallback only satisfies `set -u` if the file is
+# ever reformatted (CI's drift check would catch a mismatch anyway).
+BURNBOX_VERSION=$(sed -n 's/^var Version = "\(.*\)"/\1/p' "$PROJECT_DIR/internal/version/version.go" 2>/dev/null || true)
+BURNBOX_VERSION="${BURNBOX_VERSION:-unknown}"
 
 # Deterministic viewer detection: an inherited BURNBOX_VIEWER could point at a
 # wrapper and change what the tests exercise. Honor it only on explicit opt-in.

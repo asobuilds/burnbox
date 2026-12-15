@@ -40,17 +40,19 @@ mkdir -p "$RELEASE_DIR"
 #   bin/burnbox-core
 #   install.sh
 #   packaging/burnbox.desktop
+#   packaging/apparmor/burnbox-core
 TGZ_PATH="$RELEASE_DIR/burnbox_${BURNBOX_VERSION}_${ARCH}.tar.gz"
 
 mkdir -p "$PROJECT_DIR/tmp_package/bin"
-mkdir -p "$PROJECT_DIR/tmp_package/packaging"
+mkdir -p "$PROJECT_DIR/tmp_package/packaging/apparmor"
 cp "$PROJECT_DIR/bin/burnbox" "$PROJECT_DIR/tmp_package/bin/"
 cp "$PROJECT_DIR/bin/burnbox-core" "$PROJECT_DIR/tmp_package/bin/"
 cp "$PROJECT_DIR/scripts/install.sh" "$PROJECT_DIR/tmp_package/"
 cp "$PROJECT_DIR/packaging/burnbox.desktop" "$PROJECT_DIR/tmp_package/packaging/"
+cp "$PROJECT_DIR/packaging/apparmor/burnbox-core" "$PROJECT_DIR/tmp_package/packaging/apparmor/"
 
 cd "$PROJECT_DIR/tmp_package"
-tar czf "$TGZ_PATH" bin/ install.sh packaging/burnbox.desktop
+tar czf "$TGZ_PATH" bin/ install.sh packaging/burnbox.desktop packaging/apparmor/burnbox-core
 cd "$PROJECT_DIR"
 rm -rf "$PROJECT_DIR/tmp_package"
 
@@ -65,6 +67,7 @@ rm -rf "$PKG_BUILD_DIR"
 mkdir -p "$PKG_BUILD_DIR/DEBIAN"
 mkdir -p "$PKG_BUILD_DIR/usr/local/bin"
 mkdir -p "$PKG_BUILD_DIR/usr/local/share/applications"
+mkdir -p "$PKG_BUILD_DIR/etc/apparmor.d"
 
 # Copy binaries to the package structure (/usr/local/bin)
 cp "$PROJECT_DIR/bin/burnbox" "$PKG_BUILD_DIR/usr/local/bin/"
@@ -72,6 +75,11 @@ cp "$PROJECT_DIR/bin/burnbox-core" "$PKG_BUILD_DIR/usr/local/bin/"
 
 # Copy desktop entry to the package structure (/usr/local/share/applications)
 cp "$PROJECT_DIR/packaging/burnbox.desktop" "$PKG_BUILD_DIR/usr/local/share/applications/"
+
+# AppArmor profile: Ubuntu 24.04+ confines unprivileged user namespaces by
+# default (kernel.apparmor_restrict_unprivileged_userns=1), which denies the
+# sandbox's mounts unless this profile is loaded for burnbox-core.
+cp "$PROJECT_DIR/packaging/apparmor/burnbox-core" "$PKG_BUILD_DIR/etc/apparmor.d/burnbox-core"
 
 # Create DEBIAN/control using dynamically-determined version
 cat > "$PKG_BUILD_DIR/DEBIAN/control" <<EOF
@@ -102,10 +110,30 @@ if [ -x /usr/bin/xdg-mime ]; then
     xdg-mime default burnbox.desktop "$MIME_TYPES" 2>/dev/null || true
 fi
 
+# Load the AppArmor profile. On Ubuntu 24.04+ with
+# kernel.apparmor_restrict_unprivileged_userns=1 this profile is what permits
+# the sandbox's namespace mounts; without it BurnBox degrades to /dev/shm.
+if [ -x /sbin/apparmor_parser ] && [ -f /etc/apparmor.d/burnbox-core ]; then
+    /sbin/apparmor_parser -r /etc/apparmor.d/burnbox-core 2>/dev/null || \
+        echo "burnbox: could not load the AppArmor profile (apparmor not enabled?)" >&2
+fi
+
 exit 0
 POSTINST_EOF
 
-chmod +x "$PKG_BUILD_DIR/DEBIAN/postinst"
+# Create postrm script: unload the AppArmor profile on removal.
+cat > "$PKG_BUILD_DIR/DEBIAN/postrm" <<'POSTRM_EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -x /sbin/apparmor_parser ] && [ -f /etc/apparmor.d/burnbox-core ]; then
+        /sbin/apparmor_parser -R /etc/apparmor.d/burnbox-core 2>/dev/null || true
+    fi
+fi
+exit 0
+POSTRM_EOF
+
+chmod +x "$PKG_BUILD_DIR/DEBIAN/postinst" "$PKG_BUILD_DIR/DEBIAN/postrm"
 
 # Build the .deb package using dynamic version
 DEB_PATH="$RELEASE_DIR/burnbox_${BURNBOX_VERSION}_${ARCH}.deb"

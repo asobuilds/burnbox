@@ -35,6 +35,7 @@ jobs:
         run: |
           cargo build --release
           cargo test
+          cargo clippy --all-targets -- -D warnings
 
       - name: Publish core binary for the orchestrator
         run: |
@@ -44,7 +45,22 @@ jobs:
       - name: Build and test orchestrator (Go)
         run: |
           go build -o bin/burnbox ./cmd/burnbox
+          go vet ./...
           go test -timeout 90s ./...
 
-      - name: End-to-end acceptance
-        run: ./scripts/acceptance.sh
+      - name: Version drift check
+        run: |
+          src=$(sed -n 's/^var Version = "\(.*\)"/\1/p' internal/version/version.go)
+          readme=$(sed -n 's/^\*\*Version:\*\* v\([0-9.]*\).*/\1/p' README.md | head -n1)
+          binv=$(./bin/burnbox --version | sed 's/^BurnBox v//')
+          echo "source=$src readme=$readme binary=$binv"
+          if [ -z "$src" ] || [ "$src" != "$readme" ] || [ "$src" != "$binv" ]; then
+            echo "FATAL: version drift (single source: internal/version/version.go)" >&2
+            exit 1
+          fi
+
+      # Full pipeline including the end-to-end acceptance run. X11 checks
+      # (Xephyr/xdpyinfo) self-skip honestly on headless runners; nothing here
+      # ever reports a false PASS.
+      - name: Full verification (scripts/test_all.sh)
+        run: ./scripts/test_all.sh
