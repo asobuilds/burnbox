@@ -256,6 +256,24 @@ fn create_workspace(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// Open the host X11 socket directory without following it later.
+///
+/// The descriptor (O_PATH) keeps referring to the host directory even after
+/// `/tmp` is overlaid with a fresh tmpfs, so the bind mount below can
+/// re-attach the real sockets through `/proc/self/fd/<n>`.
+fn open_x11_socket_dir() -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = Path::new("/tmp/.X11-unix");
+    if !dir.is_dir() {
+        return None;
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .ok()
+}
+
 /// Re-attach the host X11 socket directory into the sandbox mount namespace.
 ///
 /// A host Xephyr display listens on the filesystem socket
@@ -267,15 +285,23 @@ fn create_workspace(path: &Path) -> io::Result<()> {
 /// EACCES and the viewer unable to open the display. A read-only bind mount
 /// re-attaches the directory so the socket path resolves.
 ///
+/// `source` is the pre-overlay descriptor of the host directory; without it
+/// (no host X11 dir) there is nothing to re-attach.
+///
 /// On host-policy (LSM) denial a warning is printed and `false` returned; the
 /// session continues and the viewer surfaces its own connection error.
-fn mount_x11_unix_dir() -> bool {
+fn mount_x11_unix_dir(source: Option<&File>) -> bool {
+    use std::os::fd::AsRawFd;
+    let Some(source) = source else {
+        return false;
+    };
     let dir = Path::new("/tmp/.X11-unix");
     if !dir.is_dir() {
         return false;
     }
+    let source_path = format!("/proc/self/fd/{}", source.as_raw_fd());
     match mount::<str, Path, str, str>(
-        Some("/tmp/.X11-unix"),
+        Some(&source_path),
         dir,
         None,
         MsFlags::MS_BIND,
@@ -1613,6 +1639,12 @@ fn run_sandbox(session: &Session) -> i32 {
         return EXIT_RUNTIME;
     }
 
+    // Open the host X11 socket directory BEFORE /tmp is overlaid. After the
+    // overlay the same path resolves to the fresh tmpfs, so a bind with that
+    // source would silently self-bind an empty directory and hide the host
+    // display sockets (viewer cannot open DISPLAY).
+    let x11_source = open_x11_socket_dir();
+
     // Hide host /tmp (like /home) so host temp files are not readable by the
     // target in overlay mode. Done after copy-in (source paths may be in /tmp)
     // and before X11 bind so the X11 socket can be re-mounted on top.
@@ -1640,7 +1672,7 @@ fn run_sandbox(session: &Session) -> i32 {
 
     // Make a host X11 display (Xephyr on /tmp/.X11-unix) reachable from the
     // viewer. Skipped under the jail: pivot_root hides the host /tmp anyway.
-    let x11_mounted = !session.fs_jail && mount_x11_unix_dir();
+    let x11_mounted = !session.fs_jail && mount_x11_unix_dir(x11_source.as_ref());
 
     // Optional filesystem jail. A host LSM that denies mount/pivot_root, or an
     // AppImage runtime whose payload lives under /tmp/.mount_*, only produces a
