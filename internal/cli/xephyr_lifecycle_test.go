@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,5 +154,77 @@ func TestXephyrLockStatusStates(t *testing.T) {
 	}
 	if got := xephyrLockStatusFrom(lock, alive); got != "display :99 has a stale lock (pid 777777 not running)" {
 		t.Fatalf("stale state = %q", got)
+	}
+}
+
+// TestRemoveDisplayFilesIfOwned: the stale lock/socket are removed only when
+// the lock still names our Xephyr PID, so a concurrent server is never hit.
+func TestRemoveDisplayFilesIfOwned(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "X99-lock")
+	sock := filepath.Join(dir, "X99")
+	if err := os.WriteFile(lock, []byte("42\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Not ours: nothing is removed.
+	removeDisplayFilesIfOwned(lock, sock, 43)
+	if _, err := os.Stat(lock); err != nil {
+		t.Errorf("foreign lock was removed: %v", err)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		t.Errorf("foreign socket was removed: %v", err)
+	}
+
+	// Ours: both are removed.
+	removeDisplayFilesIfOwned(lock, sock, 42)
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Errorf("own lock not removed: %v", err)
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Errorf("own socket not removed: %v", err)
+	}
+}
+
+// TestChooseXephyrDisplayRemovesStaleSocketWithoutLock: a socket file with no
+// lock file is stale (a server holds the lock before binding); it is removed so
+// the display is reusable and Xephyr does not fail to open :99.
+func TestChooseXephyrDisplayRemovesStaleSocketWithoutLock(t *testing.T) {
+	dir := t.TempDir()
+	lock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)+"-lock") }
+	sock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)) }
+	if err := os.WriteFile(sock(99), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false }, nil); got != 99 {
+		t.Fatalf("expected display 99, got %d", got)
+	}
+	if _, err := os.Stat(sock(99)); !os.IsNotExist(err) {
+		t.Errorf("stale socket not removed: %v", err)
+	}
+}
+
+// TestChooseXephyrDisplaySkipsAcceptingSocketWithoutLock: a socket that still
+// accepts connections is in use even without a lock file, so it is skipped.
+func TestChooseXephyrDisplaySkipsAcceptingSocketWithoutLock(t *testing.T) {
+	dir := t.TempDir()
+	lock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)+"-lock") }
+	sock := func(n int) string { return filepath.Join(dir, "X"+strconv.Itoa(n)) }
+
+	listener, err := net.Listen("unix", sock(99))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	if got := chooseXephyrDisplay(99, lock, sock, func(int) bool { return false }, nil); got != 100 {
+		t.Fatalf("accepting socket on :99 must be skipped: got %d", got)
+	}
+	if _, err := os.Stat(sock(99)); err != nil {
+		t.Errorf("live socket was removed: %v", err)
 	}
 }

@@ -209,6 +209,13 @@ func handleOpen(args []string) error {
 			return fmt.Errorf("screenshot path: %w", err)
 		}
 		screenshotPath = absShot
+		// The sandbox overlays /tmp and /home with fresh tmpfs, so a PNG the
+		// viewer writes there is scrubbed with the workspace and never reaches
+		// the host. Reject it up front instead of failing later with an empty
+		// artifact.
+		if err := screenshotPathHostVisible(screenshotPath); err != nil {
+			return err
+		}
 		shotDir := filepath.Dir(screenshotPath)
 		if err := os.MkdirAll(shotDir, 0o755); err != nil {
 			return fmt.Errorf("screenshot dir %s: %w", shotDir, err)
@@ -234,7 +241,18 @@ func handleOpen(args []string) error {
 
 	// Set up display (Xephyr probe or host DISPLAY). Xephyr, when started, is
 	// stopped after the session so it never leaks.
-	display, xephyr := setupXephyr()
+	//
+	// A screenshot run is headless: Firefox/Chrome --headless write the PNG
+	// without any X server, so it must not depend on Xephyr or the host
+	// DISPLAY. Skipping Xephyr here also avoids :99 stale-lock churn and the
+	// misleading "Xephyr did not open :99" warning.
+	var display string
+	var xephyr *exec.Cmd
+	if screenshotPath != "" {
+		display = getHostDisplay()
+	} else {
+		display, xephyr = setupXephyr()
+	}
 	if xephyr != nil {
 		pid := xephyr.Process.Pid
 		num, _ := strconv.Atoi(strings.TrimPrefix(display, ":"))
@@ -476,6 +494,23 @@ func viewerArgs(viewer, target, screenshot string) []string {
 	}
 }
 
+// screenshotPathHostVisible rejects screenshot destinations inside the
+// directories burnbox-core overlays with fresh tmpfs (/tmp, /home): a file
+// written there by the sandboxed viewer is wiped with the workspace and can
+// never be observed on the host.
+func screenshotPathHostVisible(path string) error {
+	cleaned := filepath.Clean(path)
+	for _, hidden := range []string{"/tmp", "/home"} {
+		if cleaned == hidden || strings.HasPrefix(cleaned, hidden+"/") {
+			return fmt.Errorf(
+				"screenshot path %s is inside %s, which the sandbox hides; use a host-visible path such as /var/tmp/%s",
+				path, hidden, filepath.Base(path),
+			)
+		}
+	}
+	return nil
+}
+
 // containsBasename reports whether any path in paths has the given basename.
 func containsBasename(paths []string, basename string) bool {
 	for _, path := range paths {
@@ -579,6 +614,16 @@ func chooseXephyrDisplay(base int, lockPath, socketPath func(int) string, pidAli
 		}
 		data, err := os.ReadFile(lockPath(n))
 		if err != nil {
+			// No lock: free. A socket without a lock is stale by X semantics
+			// (a server holds the lock before binding), but remove it only when
+			// nothing accepts connections on it.
+			if _, statErr := os.Stat(socketPath(n)); statErr == nil {
+				if conn, derr := net.DialTimeout("unix", socketPath(n), 200*time.Millisecond); derr == nil {
+					_ = conn.Close()
+					continue
+				}
+				_ = os.Remove(socketPath(n))
+			}
 			return n // no lock: free
 		}
 		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
@@ -625,12 +670,18 @@ func newXephyrStopperAt(cmd *exec.Cmd, lockPath, socketPath string, pid int) fun
 			}
 			// Remove the lock/socket only if they belong to this session's
 			// Xephyr (never a concurrent server's).
-			if data, err := os.ReadFile(lockPath); err == nil &&
-				strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
-				_ = os.Remove(lockPath)
-				_ = os.Remove(socketPath)
-			}
+			removeDisplayFilesIfOwned(lockPath, socketPath, pid)
 		})
+	}
+}
+
+// removeDisplayFilesIfOwned deletes the X lock and socket only when the lock
+// still names pid. A lock written by a concurrent server is left untouched.
+func removeDisplayFilesIfOwned(lockPath, socketPath string, pid int) {
+	if data, err := os.ReadFile(lockPath); err == nil &&
+		strings.TrimSpace(string(data)) == strconv.Itoa(pid) {
+		_ = os.Remove(lockPath)
+		_ = os.Remove(socketPath)
 	}
 }
 
@@ -702,9 +753,11 @@ func setupXephyrDisplay() (string, *exec.Cmd) {
 		}
 	}
 
-	// Timeout: kill Xephyr, show its stderr, fall back to host DISPLAY.
+	// Timeout: kill Xephyr, show its stderr, fall back to host DISPLAY. The
+	// lock/socket Xephyr created must not survive as a stale :99 lock.
 	_ = xephyrCmd.Process.Kill()
 	_, _ = xephyrCmd.Process.Wait()
+	removeDisplayFilesIfOwned(xephyrLockPath(num), xephyrSocketPath(num), xephyrCmd.Process.Pid)
 	fmt.Fprintf(os.Stderr, "warn: Xephyr did not open %s within 3s; using host DISPLAY\nXephyr stderr:\n%s\n", display, stderr.String())
 	return getHostDisplay(), nil
 }
