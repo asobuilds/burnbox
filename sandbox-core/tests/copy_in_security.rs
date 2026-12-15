@@ -158,6 +158,8 @@ fn no_path_traversal_via_crafted_copy_in_filename() {
         .expect("read workspace")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        // The core's own viewer-compat stub dir is internal, not staged input.
+        .filter(|name| name != ".burnbox-compat")
         .collect();
     assert_eq!(entries, vec!["safe.txt".to_string()], "unexpected workspace entries: {entries:?}");
     assert!(!Path::new(&workspace).join("sub").exists(), "path component leaked into workspace");

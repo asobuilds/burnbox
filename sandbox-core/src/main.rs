@@ -1631,6 +1631,13 @@ fn run_sandbox(session: &Session) -> i32 {
         Err(error) => eprintln!("burnbox-core: warning: fresh /proc unavailable: {error}"),
     }
 
+    // Viewer-compat: a bwrap stub that reports "sandbox unavailable" in the
+    // wording Glycin 2.x recognizes (see BWRAP_COMPAT_STUB). Failure is only a
+    // warning: the viewer then behaves exactly as before.
+    if let Err(error) = create_viewer_compat_stub(&session.mount_point) {
+        eprintln!("burnbox-core: warning: cannot create viewer compat stub: {error}");
+    }
+
     // Stage host files before hiding /tmp: copy-in reads absolute host source
     // paths (often under /tmp). Staged copies land in the RAM workspace.
     if let Err(error) = copy_in_files(session) {
@@ -1789,6 +1796,32 @@ fn session_exit_code(status: Option<WaitStatus>) -> i32 {
     }
 }
 
+/// Directory inside the workspace holding viewer-compatibility stubs.
+const COMPAT_DIR: &str = ".burnbox-compat";
+
+/// Stub `bwrap` that reports Glycin's own "bubblewrap cannot work" condition.
+///
+/// BurnBox's seccomp deny-list always kills `mount(2)`, so a nested bubblewrap
+/// sandbox can never start here. Glycin 2.x probes `bwrap` and falls back to
+/// an unsandboxed loader when it recognizes this failure; without the stub the
+/// bwrap child dies with SIGSYS and the viewer can report "channel error".
+/// `GLYCIN_DISABLE_SANDBOX` is still exported for Glycin 1.x, but 2.x ignores
+/// it (it only reads GLYCIN_DATA_DIR/Glycin's loader seccomp setting).
+const BWRAP_COMPAT_STUB: &str = "#!/bin/sh\n\
+echo 'bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.' >&2\n\
+exit 1\n";
+
+/// Create the viewer-compat stub directory inside the RAM workspace. The
+/// stub lives in the workspace, so it falls inside the zeroize scrub boundary.
+fn create_viewer_compat_stub(workspace: &Path) -> io::Result<()> {
+    let dir = workspace.join(COMPAT_DIR);
+    fs::create_dir_all(&dir)?;
+    let stub = dir.join("bwrap");
+    fs::write(&stub, BWRAP_COMPAT_STUB)?;
+    fs::set_permissions(&stub, Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 /// Build an explicit environment that points HOME and TMPDIR at the RAM
 /// workspace without mutating global state after clone/fork.
 fn build_environment(session: &Session, jail_active: bool) -> Vec<CString> {
@@ -1836,7 +1869,23 @@ where
         .iter()
         .any(|(key, value)| key == "BURNBOX_PRESERVE_PROXY" && value == "1");
 
+    // Inside the jail the host workspace path is gone; /sandbox is the same
+    // RAM mount rebound into the new root.
+    let workspace_path = if jail_active {
+        Path::new(fs_jail::SANDBOX_PATH)
+    } else {
+        session.mount_point.as_path()
+    };
+    let workspace = workspace_path
+        .to_str()
+        .expect("workspace path is not valid UTF-8");
+    // The compat stub directory must come first on PATH so Glycin resolves
+    // `bwrap` to the deterministic "sandbox unavailable" stub (see
+    // BWRAP_COMPAT_STUB) instead of the real binary that only dies with SIGSYS.
+    let compat_dir = format!("{workspace}/{COMPAT_DIR}");
+
     let mut environment = Vec::new();
+    let mut path_seen = false;
     for (key, value) in vars {
         let name = key.as_os_str();
         if SCRUBBED_ENV.iter().any(|scrub| name == OsStr::new(scrub)) {
@@ -1847,21 +1896,22 @@ where
         }
         let mut entry = key.as_bytes().to_vec();
         entry.push(b'=');
+        if name == OsStr::new("PATH") {
+            path_seen = true;
+            entry.extend_from_slice(compat_dir.as_bytes());
+            entry.push(b':');
+        }
         entry.extend_from_slice(value.as_bytes());
         if let Ok(entry) = CString::new(entry) {
             environment.push(entry);
         }
     }
-    // Inside the jail the host workspace path is gone; /sandbox is the same
-    // RAM mount rebound into the new root.
-    let workspace = if jail_active {
-        fs_jail::SANDBOX_PATH
-    } else {
-        session
-            .mount_point
-            .to_str()
-            .expect("workspace path is not valid UTF-8")
-    };
+    if !path_seen {
+        environment.push(
+            CString::new(format!("PATH={compat_dir}:/usr/local/bin:/usr/bin:/bin"))
+                .expect("compat path cannot contain NUL"),
+        );
+    }
     environment.push(
         CString::new(format!("HOME={workspace}")).expect("workspace path cannot contain NUL"),
     );
@@ -1887,9 +1937,12 @@ where
     }
     // Glycin (GNOME image loader used by modern Firefox) spawns a sandboxed
     // helper (bwrap/seccomp). BurnBox already provides the outer namespace +
-    // seccomp boundary; the nested sandbox's syscalls conflict with our filter
-    // and cause "Exiting due to channel error". Disable only Glycin's inner
-    // sandbox; BurnBox seccomp remains installed below before exec.
+    // seccomp boundary; the nested sandbox's mount(2) can never succeed under
+    // our deny-list and its death surfaces as "Exiting due to channel error".
+    // Glycin 1.x honors GLYCIN_DISABLE_SANDBOX; Glycin 2.x ignores it and
+    // instead falls back when `bwrap` reports failure, which the compat stub
+    // on PATH guarantees (see BWRAP_COMPAT_STUB). BurnBox seccomp remains
+    // installed below before exec.
     environment.push(
         CString::new("GLYCIN_DISABLE_SANDBOX=i-know-the-risks")
             .expect("static entry has no NUL"),
@@ -2253,9 +2306,8 @@ mod tests {
             .any(|entry| entry.as_bytes() == b"http_proxy=http://10.0.0.1:3128"));
     }
 
-    #[test]
-    fn environment_disables_glycin_inner_sandbox() {
-        let session = Session {
+    fn test_session(mount_point: &str) -> Session {
+        Session {
             mode: "offline".to_string(),
             ram_mb: 16,
             target: "/usr/bin/firefox".to_string(),
@@ -2264,8 +2316,13 @@ mod tests {
             seccomp_strict: false,
             fs_jail: false,
             timeout_secs: 0,
-            mount_point: PathBuf::from("/dev/shm/burnbox-42"),
-        };
+            mount_point: PathBuf::from(mount_point),
+        }
+    }
+
+    #[test]
+    fn environment_disables_glycin_inner_sandbox() {
+        let session = test_session("/dev/shm/burnbox-42");
         let environment = build_environment_from(&session, false, Vec::<(OsString, OsString)>::new());
         assert!(
             environment
@@ -2275,6 +2332,62 @@ mod tests {
         );
         // Outer BurnBox seccomp is still installed in exec_target() before execve.
         assert!(!session.seccomp_strict, "test covers default (deny-list) mode");
+    }
+
+    #[test]
+    fn environment_prepends_bwrap_compat_dir_to_path() {
+        let session = test_session("/dev/shm/burnbox-42");
+        let environment = build_environment_from(
+            &session,
+            false,
+            vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+        );
+        let path = environment
+            .iter()
+            .find(|entry| entry.as_bytes().starts_with(b"PATH="))
+            .expect("PATH entry");
+        assert_eq!(
+            path.as_bytes(),
+            b"PATH=/dev/shm/burnbox-42/.burnbox-compat:/usr/bin:/bin",
+            "compat stub dir must come first on PATH"
+        );
+    }
+
+    #[test]
+    fn environment_sets_path_when_host_has_none() {
+        let session = test_session("/dev/shm/burnbox-42");
+        let environment = build_environment_from(&session, false, Vec::<(OsString, OsString)>::new());
+        let path = environment
+            .iter()
+            .find(|entry| entry.as_bytes().starts_with(b"PATH="))
+            .expect("PATH entry");
+        assert_eq!(
+            path.as_bytes(),
+            b"PATH=/dev/shm/burnbox-42/.burnbox-compat:/usr/local/bin:/usr/bin:/bin"
+        );
+    }
+
+    #[test]
+    fn bwrap_compat_stub_reports_sandbox_unavailable() {
+        let dir = std::env::temp_dir().join(format!("burnbox-compat-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create compat test dir");
+        create_viewer_compat_stub(&dir).expect("create stub");
+
+        let stub = dir.join(COMPAT_DIR).join("bwrap");
+        let mode = fs::metadata(&stub).expect("stub metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "stub must be executable");
+        let output = std::process::Command::new(&stub)
+            .output()
+            .expect("run stub");
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // This is the wording Glycin treats as "bwrap syscalls not available".
+        assert!(
+            stderr.contains("No permissions to create a new namespace"),
+            "stub must report the recognized failure: {stderr}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
