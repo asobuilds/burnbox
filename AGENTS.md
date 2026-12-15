@@ -1,7 +1,7 @@
 # AGENTS.md — BurnBox Multi-Agent Governance
 
 Two autonomous agents build this repo **concurrently** in split terminals inside
-`~/projects/burnbox`. Strict domain ownership prevents write clashes.
+the repository root (`~/burnbox`). Strict domain ownership prevents write clashes.
 
 ## Roles & write scopes
 | Agent | Role | Exclusive write scope |
@@ -14,7 +14,7 @@ Two autonomous agents build this repo **concurrently** in split terminals inside
 Agent B (`go build -o`). `bin/` and `target/` are gitignored — never commit binaries.
 
 ## Startup protocol (every session)
-1. Read `AGREEMENT.md` (CLI/JSON contract, **Amendment v1.1**), `RESOLUTION.md` (concurrency + host incidents), and this file.
+1. Read `AGREEMENT.md` (CLI/JSON contract, **Amendment v1.2**), `RESOLUTION.md` (concurrency + host incidents), and this file.
 2. Touch **only** your scope. Never edit the other agent's files or governance/README.
 3. Respect host constraints: **no sudo**, AppArmor `unprivileged_userns` (tmpfs `mount` denied ⇒ `/dev/shm` fallback), `CLONE_NEWNET` allowed, `Xephyr` present.
 4. Run your verification block; commit with your prefix (`opencode:` / `go:`) only when green.
@@ -40,7 +40,7 @@ go test ./... && go build -o bin/burnbox ./cmd/burnbox
 - [x] M1 Go orchestrator MVP
 - [x] M2 Rust namespace + RAM zero-wipe core
 - [x] M3 Offline `CLONE_NEWNET` assertion · Seccomp-BPF · `--copy-in` staging · smart URL/file routing · Xephyr display isolation
-- [ ] M4 Desktop integration + packaging
+- [x] M4 Desktop integration + packaging
 
 ## Milestone 4 status (2026-11-23) — shipped
 - Agent B delivered `scripts/install.sh` (user-space `~/.local/bin` + `xdg-mime`, no sudo) and the `cmd/burnbox/main.go` banner.

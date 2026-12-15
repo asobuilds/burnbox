@@ -41,7 +41,7 @@ BurnBox evaluates whether these constraints can be reconciled in a single user-s
 
 ### Two-engine design
 
-- **Orchestrator (Go, `cmd/` and `internal/`):** parses `burnbox open|doctor|list|kill`; loads defaults from `$BURNBOX_CONFIG`, `~/.config/burnbox/config.toml` or `config.json`; resolves the native viewer (`BURNBOX_VIEWER` → native Firefox ELF → native Chromium/Chrome → `xdg-open`, skipping `#!`/snap shims via `isNativeELF()`); probes Xephyr for an isolated `:99` display with a host-`DISPLAY` fallback; locates `burnbox-core` via `PATH` → `~/.local/bin` → `./bin`; streams the core's stdout to the terminal and parses its two JSON lines into user-facing messages.
+- **Orchestrator (Go, `cmd/` and `internal/`):** parses `burnbox open|doctor|list|kill`; loads defaults from `$BURNBOX_CONFIG`, `~/.config/burnbox/config.toml` or `config.json`; resolves the native viewer (`BURNBOX_VIEWER` → native Firefox ELF → native Chromium/Chrome → `xdg-open`, skipping `#!`/snap shims via `isNativeELF()`); starts an isolated Xephyr display (first free `:99+`, recovering stale locks and lock-free stale sockets, probing the abstract socket too) with a host-`DISPLAY` fallback; locates `burnbox-core` via `PATH` → `~/.local/bin` → `./bin`; streams the core's stdout to the terminal and parses its two JSON lines into user-facing messages.
 - **Sandbox core (Rust, `sandbox-core/`):** creates the namespaces and a sync pipe, writes uid/gid maps, mounts the RAM workspace (or falls back to `/dev/shm/burnbox-*`) and a private `/home`, starts `slirp4netns` when available, installs seccomp-BPF, forks the target, and owns all cleanup paths.
 
 ### Execution contract
@@ -66,23 +66,27 @@ All diagnostics go to stderr. Exit codes are `0` clean, `1` runtime error, `2` n
 1. Go resolves the viewer/config/display and invokes the core with `--mode`, `--ram-mb`, `--target` and `--` arguments.
 2. The core creates a private RAM workspace, copies any `--copy-in` files into it, and redirects `HOME`/`TMPDIR` there.
 3. The namespace supervisor applies rlimits (`RLIMIT_NPROC`, `RLIMIT_AS`, and `RLIMIT_CPU` with `--timeout`), the seccomp filter and, if requested, the `pivot_root` jail; then it execs the target.
-4. Online sessions attach `slirp4netns` for user-mode TCP/IP when available; offline sessions assert that only loopback is visible.
+4. Online sessions attach `slirp4netns` for user-mode TCP/IP when available: the parent holds the supervisor's netns descriptor (passed over a `SCM_RIGHTS` socketpair after a dumpable handshake) and slirp enters that namespace, while DNS is wired by bind-mounting a `resolv.conf` pointing at slirp's `10.0.2.3` resolver (or by running a loopback DNS proxy when the host stub cannot be replaced). Offline sessions assert that only loopback is visible.
 5. Teardown — whether normal, signal-driven (`SIGTERM`/`SIGINT`/`SIGHUP`/`SIGPIPE` via a self-pipe) or a wall-clock timeout owned by the parent — stops the network, zeroizes every file, removes the workspace, emits `wiped` and exits with the mapped code.
 
 ### Glycin and sandboxed Firefox
 
 Modern Firefox loads images through Glycin (the GNOME image loader), which normally spawns its own sandboxed helper (`bwrap`/seccomp). That nested sandbox can never start inside BurnBox: bubblewrap needs `mount(2)`, which the seccomp deny-list always kills, and the helper's death surfaces as Firefox's `Exiting due to channel error`. BurnBox therefore exports `GLYCIN_DISABLE_SANDBOX=i-know-the-risks` (honored by Glycin 1.x) and, because Glycin 2.x ignores that variable, also places a `bwrap` compatibility stub first on the viewer's `PATH` that reports the failure Glycin 2.x recognizes, so it falls back to an unsandboxed loader with its own `WARNING: Glycin running without sandbox`. Only Glycin's inner sandbox is affected; BurnBox's namespace and seccomp boundary remains installed before `execve`.
 
+### X11 display isolation
+
+The orchestrator starts a dedicated `Xephyr` display (first free number from `:99`, recovering stale lock files whose holder is dead and stale sockets nobody accepts on, and probing the abstract-namespace socket) and stops it on every return path and on `SIGINT`/`SIGTERM`, removing only its own lock and socket. Inside the sandbox, the core re-attaches the host `/tmp/.X11-unix` directory with a bind mount whose source is an `O_PATH` descriptor opened *before* `/tmp` is overlaid (a later path lookup would resolve to the empty fresh tmpfs and silently hide the display sockets). The viewer environment forces X11 (`XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, `WAYLAND_DISPLAY` unset) and strips host credentials (`XAUTHORITY`, `SSH_AUTH_SOCK`, `DBUS_SESSION_BUS_ADDRESS`, `GPG_AGENT_INFO`) plus proxy variables unless `BURNBOX_PRESERVE_PROXY=1`. Close the Firefox window to end a session; closing Xephyr first makes the viewer exit with an error.
+
 ### Release and verification method
 
-`scripts/release.sh` is the single no-sudo pipeline: derive the version from `internal/version/version.go`; build and publish `burnbox-core`; assert fresh core flags (`--fs-jail`, `--timeout`); build the Go binary and enforce a binary-versus-source version-drift kill-switch; run `go test ./...`; package `.deb` and `.tar.gz` with dynamic `dpkg --print-architecture`; generate `release/SHA256SUMS`; and run `burnbox doctor` as an advisory check. GitHub Actions validates the matrix `ubuntu-22.04`/`ubuntu-24.04` × `amd64`/`arm64` on native arm64 runners.
+`scripts/release.sh` is the single no-sudo pipeline: derive the version from `internal/version/version.go`; build and publish `burnbox-core`; run `cargo test`; assert fresh core flags (`--fs-jail`, `--timeout`, `--seccomp-strict`); build the Go binary and enforce a binary-versus-source version-drift kill-switch; run `go test ./...`; package `.deb` and `.tar.gz` with dynamic `dpkg --print-architecture`; generate `release/SHA256SUMS`; and run `burnbox doctor` as an advisory check. GitHub Actions validates the matrix `ubuntu-22.04`/`ubuntu-24.04` × `amd64`/`arm64` on native arm64 runners.
 
 ## 5. Complexities Involved
 
 - **AppArmor and tmpfs fallback (M2/M11):** `mount("tmpfs", ...)` returns `EACCES` under Ubuntu's `unprivileged_userns` profile. The core falls back to a mode-0700 `/dev/shm/burnbox-<pid>` directory — already kernel tmpfs — and logs the degradation. The `/home` overlay is skipped in that mode, but `HOME` still points into the isolated workspace.
 - **Seccomp fall-through and viewer compatibility (M6/M7):** a classic-BPF allow-list initially defaulted to ALLOW on unlisted syscalls; it was corrected to default KILL and covered with a BPF evaluator test. Iterative `strace` discovery added viewer-safe syscalls while keeping `ptrace`, `mount` and `bpf` killed.
 - **Snap wrapper incompatibility (M8/M9):** `/usr/bin/firefox` is frequently a shell shim that starts `snap-confine` and fails with `cap_dac_override not found`. Viewer discovery checks the ELF magic and rejects `#!` wrappers, preferring the native Firefox ELF under `/snap/firefox/current/usr/lib/firefox/firefox`.
-- **Symlink escape prevention (M9):** staged `--copy-in` inputs are opened with `O_NOFOLLOW`/`lstat` checks; direct and intermediate symlinks are rejected so host files cannot be read through the sandbox boundary.
+- **Symlink escape prevention (M9):** staged `--copy-in` inputs are opened one path component at a time (`O_PATH|O_DIRECTORY|O_NOFOLLOW` for each directory, `O_NOFOLLOW` for the final file), so direct and intermediate symlinks are rejected atomically (no `lstat`-then-open race) and host files cannot be read through the sandbox boundary. Only the basename is staged, mode `0600`, inside the workspace; no path component can traverse out.
 - **Signal-safe scrubbing (M6):** an async handler must not allocate or call complex cleanup routines; it only sets an atomic flag and writes one byte to a self-pipe, waking `poll()` so the parent can scrub safely.
 - **Timeout scrubbing (M11.1):** the wall-clock deadline moved from the supervisor to the parent. On expiry the parent `SIGKILL`s the PID-namespace supervisor, reaps it with a bounded `WNOHANG` loop, stops `slirp4netns`, scrubs the workspace, emits `wiped` and exits `1` — closing the `/dev/shm` leak.
 - **AppImage pivot_root guard (M12):** AppImage payloads under `/tmp/.mount_*` are outside the static `/usr`/`/lib`/`/lib64`/`/bin` bind list. `--fs-jail` detects that layout from the target, `APPDIR` or the current executable and falls back to the overlay with a warning rather than hiding the viewer's own libraries.
@@ -116,27 +120,27 @@ cd burnbox && ./install.sh
 
 The tarball and `.deb` both contain `bin/burnbox` (Go) and `bin/burnbox-core` (Rust), plus the AppArmor profile (`packaging/apparmor/burnbox-core`; `/etc/apparmor.d/burnbox-core` in the `.deb`). `install.sh` copies them into `~/.local/bin`, registers the desktop entry and sets BurnBox as the default handler for PDF, ZIP, HTML, DOCX, `x-scheme-handler/http` and `x-scheme-handler/https`; no `sudo` is required. `release/SHA256SUMS` provides hashes for verifying downloaded artifacts.
 
-**AppArmor on Ubuntu 24.04+.** Ubuntu confines unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns=1`), which denies the sandbox's mounts and makes BurnBox fall back to `/dev/shm` without X11 re-attachment. Install and reload the shipped profile once (the `.deb` does this in its post-install script; for the tarball run it manually):
+**AppArmor on Ubuntu 24.04+/26.04.** With `kernel.apparmor_restrict_unprivileged_userns=1` (the Ubuntu default), creating an unprivileged user namespace transitions the process into the `unprivileged_userns` AppArmor profile *unless a profile matches the executable path*; that generic profile denies the sandbox's mounts, so BurnBox degrades to the `/dev/shm` workspace without `/home` overlay or X11 re-attachment. The shipped `packaging/apparmor/burnbox-core` profile attaches to the core executable, uses `flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain)` (disconnected nsfs handles and the X11 socket dir stay reachable; complain mode logs rather than enforces) and is packaged in both the `.deb` (`/etc/apparmor.d/burnbox-core`, reloaded by the post-install script) and the `.tar.gz`. Install and reload it once:
 
 ```bash
 sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
 sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
 ```
 
-The profile attaches to `/home/*/*/bin/burnbox-core` (covering both `~/burnbox/bin` and `~/.local/bin`) and to `/usr/local/bin/burnbox-core` (the `.deb` location). `burnbox doctor` reports whether the userns/mount path works on the host.
+`install.sh` prints exactly these commands when it cannot load the profile itself (no root and no passwordless `sudo`). The profile attaches to `/home/*/*/bin/burnbox-core` (covering both `~/burnbox/bin` and `~/.local/bin`) and to `/usr/local/bin/burnbox-core` (the `.deb` location). `burnbox doctor` reports whether the userns/mount path works on the host.
 
 ### Command-line usage
 
 ```bash
 burnbox --version
-burnbox doctor                         # 7 host readiness checks
+burnbox doctor                         # 8 host readiness checks
 
 # Local file: staged inside the RAM workspace via --copy-in
 burnbox open report.pdf --offline --copy-in report.pdf --ram 256
 
 # URL: wrapped in a native viewer executable, no raw URL as --target
 burnbox open https://example.com --online
-burnbox open https://example.com --screenshot /tmp/proof.png
+burnbox open https://example.com --screenshot /var/tmp/proof.png
 
 # Force mode regardless of config defaults
 burnbox open report.pdf --offline
@@ -145,7 +149,7 @@ burnbox open https://example.com --online
 
 `--offline`/`-o` and `--online` select the mode; `--ram`/`-r` sets the workspace size in MiB; `--copy-in` is repeatable; `--screenshot` requests a viewer screenshot artifact. Advanced core flags are available on `burnbox-core` directly: `--fs-jail`, `--seccomp-strict` and `--timeout <SECS>`.
 
-`--screenshot` is validated as a real artifact, not just an exit code: the path is resolved to an absolute host path, its directory is created and probed for writability, and the produced file must be a non-empty PNG. In headless tests the screenshot is rendered by Firefox against a dedicated `Xvfb` display; in normal use (overlay mode) the viewer writes to the host-visible path you passed, while the session's other files stay inside the RAM workspace.
+`--screenshot` runs headless: no Xephyr and no host `DISPLAY` is required (Firefox/Chrome write the PNG in `--headless` mode). The path is resolved to an absolute host path, its directory is created and probed for writability, and the produced file must be a non-empty PNG. It must be a host-visible path such as `/var/tmp/proof.png`: paths under `/tmp` or `/home` are rejected up front, because the sandbox overlays those directories and the artifact would be scrubbed with the workspace. The acceptance suite's deterministic screenshot check renders Firefox against a dedicated `Xvfb` display; in a normal BurnBox session the viewer writes the PNG to the host-visible path you passed, while the session's other files stay inside the RAM workspace.
 
 ### Session management
 
@@ -154,7 +158,9 @@ burnbox list                 # active/stale RAM workspaces with their PIDs
 burnbox kill <pid|burnbox-pid|path>   # SIGTERM to the parent → safe scrub
 ```
 
-`kill` only targets a PID that owns a live `/dev/shm/burnbox-<pid>` workspace; the signal triggers the same zeroize-and-remove path as a normal exit, and a stale session is reported for manual cleanup rather than killed blindly.
+`list` marks each workspace `[active]` or `[stale]` by probing the owner PID. `kill` only targets a PID that owns a live `/dev/shm/burnbox-<pid>` workspace **and** still runs a `burnbox-core` executable (`/proc/<pid>/exe`, the PID-reuse guard); it sends `SIGTERM`, and the core performs its signal-safe scrub and emits `wiped`. A stale or recycled PID is reported for manual cleanup rather than signalled blindly.
+
+`burnbox doctor` runs 8 host-readiness checks: AppArmor unprivileged userns (tmpfs mount probe), `CLONE_NEWNET`, Xephyr runnable plus X lock status (free / live pid / stale lock), seccomp availability, viewer on PATH, `/dev/shm` writability, slirp4netns availability, and a netns-access probe (spawns a short sandbox and opens the supervisor's `/proc/<pid>/ns/net`; it always scrubs its workspace before returning and reports a failure if teardown fails).
 
 ### Right-click integration
 
@@ -170,12 +176,31 @@ mode = "offline"   # offline | online (built-in default: online)
 ram_mb = 256       # positive integer (built-in default: 512)
 ```
 
+### Daily-use rules
+
+- **Open real files by their existing absolute path** (for example `burnbox open /home/you/Documents/report.pdf`). Do not pass symlinks or placeholder paths: `--copy-in` deliberately rejects symlinks, and the target must be an executable or an existing file.
+- **Close the Firefox window to end the session, not the Xephyr window.** Closing Xephyr first tears the display out from under Firefox, which then exits `1` and can surface Glycin channel errors; close Firefox and Xephyr is stopped automatically.
+- **Screenshots must go to a host-visible path** such as `/var/tmp/proof.png`. `/tmp` and `/home` paths are rejected: the sandbox overlays those directories, so the artifact would be wiped with the workspace.
+- **Verify cleanup after a session** (all commands are read-only):
+
+  ```bash
+  burnbox list                          # no [active]/[stale] entries for your session
+  ls -d /dev/shm/burnbox-* 2>/dev/null    # nothing left behind
+  pgrep -af 'Xephyr|slirp4netns'          # no helper processes from the session
+  ls /tmp/.X*-lock 2>/dev/null            # only locks owned by live displays
+  ```
+
+  `SIGKILL` cannot be caught, so a hard-killed session may leave a stale `/dev/shm/burnbox-<pid>` directory; `burnbox list` flags it `[stale]` and it can be removed manually once the owner is gone.
+
 ### Building and verifying from source
 
 ```bash
 go test ./... && go build -o bin/burnbox ./cmd/burnbox
-./scripts/release.sh    # Rust → Go → tests → package → SHA256SUMS → advisory doctor
-./scripts/acceptance.sh # real artifact / non-leak assertions with honest SKIPs
+./scripts/test_all.sh     # go build/vet/test + cargo test/clippy + acceptance + /dev/shm/process leak checks
+./scripts/smoke_online.sh # sandboxed HTTP fetch through slirp4netns; honest SKIP if unavailable
+./scripts/smoke_x11.sh    # Xephyr + xdpyinfo reachability; honest SKIP if Xephyr/xdpyinfo absent
+./scripts/acceptance.sh   # real artifact / non-leak assertions with honest SKIPs (4/4 on a full host)
+./scripts/release.sh      # Rust build+test → Go build+test → package → SHA256SUMS → advisory doctor
 ```
 
 ## 8. Scope and Limitations
@@ -183,6 +208,7 @@ go test ./... && go build -o bin/burnbox ./cmd/burnbox
 - **Linux only.** The implementation depends on Linux namespaces and seccomp-BPF. Hosts must permit unprivileged user namespaces; no Windows, macOS or Android backend exists yet.
 - **Host policy degrades isolation.** Where AppArmor denies private mounts, the `/dev/shm` fallback keeps the workspace RAM-only but the host `/home` overlay is skipped, so host files remain visible unless an `--fs-jail` succeeds. This is logged to stderr and never hidden.
 - **Live URLs need `slirp4netns`.** Without it, an unprivileged network namespace is loopback-only and the core warns: `Warning: slirp4netns not found; network isolation is strict loopback only. Install slirp4netns for live URL fetching.` `burnbox doctor` reports the same capability informationally.
+- **Interactive Firefox is best-effort.** Firefox's own multi-process content sandbox can occasionally lose a content process inside the namespace sandbox, surfacing as repeated `Exiting due to channel error` lines and exit `1`; reopening the document is the practical workaround. Headless `--screenshot` runs are deterministic and are what the test suites assert.
 - **Snap wrapper caveat.** `snap-confine` requires capabilities unavailable inside the sandbox; BurnBox skips `#!` snap shims and prefers native ELF viewers. A host with only a snap browser may need a native Firefox/Chromium or `BURNBOX_VIEWER` override for GUI URLs.
 - **Xephyr is optional.** If `/usr/bin/Xephyr` is absent or fails to start, the session uses the host `DISPLAY`, reducing display isolation (stderr warns).
 - **`--fs-jail` is opt-in and best-effort.** `pivot_root`, fresh `hidepid=2` procfs and the static bind list may be denied by the host LSM; AppImage `/tmp/.mount_*` payloads deliberately trigger the overlay fallback. In these cases the tool warns and continues rather than failing closed on a host-policy denial.

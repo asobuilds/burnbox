@@ -1,11 +1,23 @@
 # AppArmor profile for the BurnBox sandbox core.
 #
+# Needed on Ubuntu 24.04+/26.04: with
+# kernel.apparmor_restrict_unprivileged_userns=1 a new user namespace
+# transitions into the generic `unprivileged_userns` profile unless a profile
+# matches the executable path, and that generic profile denies the sandbox's
+# mounts. Attaching this profile to burnbox-core is what permits them.
+#
 # attach_disconnected is required because the namespace handles the sandbox
 # uses (nsfs: /proc/<pid>/ns/net, /proc/<pid>/ns/user) live on an internal
 # mount that is not attached to the process root. Without it, opening them
 # fails with EACCES ("Failed name lookup - disconnected path") even when the
 # profile is in complain mode. The X11 socket directory is re-attached by a
-# bind mount inside the sandbox, but nsfs cannot be.
+# bind mount inside the sandbox, but nsfs cannot be; attach_disconnected.path
+# covers the /tmp/.X11-unix bind source.
+#
+# The profile loads in complain mode (see flags below): denials are logged, not
+# enforced, so it never hard-blocks a viewer. Reload after any change:
+#   sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
+#   sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
 abi <abi/4.0>,
 include <tunables/global>
 

@@ -3,13 +3,30 @@ set -euo pipefail
 
 # BurnBox End-to-End Acceptance Script
 # Final user-facing validation of the burnbox open workflow.
-# No sudo required.
+# No sudo required. Requires bin/burnbox and bin/burnbox-core (run
+# scripts/release.sh or the per-agent build commands first).
+#
+# Environment:
+#   BURNBOX_VIEWER is unset unless BURNBOX_ACCEPTANCE_KEEP_VIEWER=1, so viewer
+#   detection is deterministic (an inherited wrapper cannot change the tests).
+#
+# Isolation of this script's side effects:
+#   - /dev/shm/burnbox-* is baselined first; only workspaces created by this run
+#     whose owner is dead are removed, and new leftovers fail the run.
+#   - X lock/socket files are baselined too: only this run's stale locks (from
+#     its Xephyr/Xvfb children, holder dead) are removed; pre-existing ones are
+#     reported, never touched. Live concurrent sessions are never wiped.
 #
 # Tests:
-#   1. Open a local dummy file offline — assert exit 0 and NO /dev/shm leak
-#   2. Open a local HTML file online — require viewer artifact (--screenshot)
-#   3. Open a live URL (via string concatenation) — SKIP if no native viewer
+#   1. Open a local dummy file offline — assert exit 0 and NO /dev/shm leak;
+#      Firefox headless screenshot must be a non-empty PNG with no channel error
+#   2. Open a local HTML file online; screenshot via Xvfb (SKIP without xvfb-run
+#      or a native viewer)
+#   3. Open a live URL (via string concatenation) — SKIP without slirp4netns,
+#      curl or network; the sandboxed curl fetch must show Example Domain
 #   4. Negative: sandboxed viewer must NOT read host file outside /home
+#
+# Summary is 4 tests on a full host; SKIPs are honest, never fake PASSes.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -125,15 +142,20 @@ OUTPUT1=$(BURNBOX_VIEWER=/bin/cat "$BIN" open "$DUMMY_FILE" --offline --ram 512 
 RC1=$?
 set -e
 
-# Glycin regression (user-facing): Firefox offline local-file open must not emit
-# channel errors and must exit 0. Keep this non-fatal to display issues.
+# Glycin regression (user-facing): a Firefox headless screenshot of the local
+# file must exit 0, write a non-empty PNG and emit no channel errors. Headless
+# mode needs no Xephyr/display and is deterministic (an interactive Firefox
+# window cannot be closed by a script and its multi-process teardown is racy
+# under the namespace sandbox). Skipped honestly without a native Firefox.
 GLYCIN_RC=0
 GLYCIN_OUT=""
 GLYCIN_RAN=no
-if [ "$NATIVE_VIEWER" = "yes" ] && echo "$VIEWER_PATH" | grep -qi firefox && [ -S /tmp/.X11-unix/X1 ]; then
+GLYCIN_SHOT="/var/tmp/bb_acc_glycin.png"
+rm -f "$GLYCIN_SHOT"
+if [ "$NATIVE_VIEWER" = "yes" ] && echo "$VIEWER_PATH" | grep -qi firefox; then
   GLYCIN_RAN=yes
   set +e
-  GLYCIN_OUT=$(BURNBOX_VIEWER="$VIEWER_PATH" "$BIN" open "$DUMMY_FILE" --offline --ram 512 --copy-in "$DUMMY_FILE" 2>&1)
+  GLYCIN_OUT=$(BURNBOX_VIEWER="$VIEWER_PATH" "$BIN" open "$DUMMY_FILE" --offline --ram 512 --copy-in "$DUMMY_FILE" --screenshot "$GLYCIN_SHOT" 2>&1)
   GLYCIN_RC=$?
   set -e
 fi
@@ -160,17 +182,20 @@ elif [ "$GLYCIN_RAN" = "yes" ] && echo "$GLYCIN_OUT" | grep -q "Exiting due to c
     echo "$GLYCIN_OUT" | tail -n 40
     FAILURES=$((FAILURES + 1))
 elif [ "$GLYCIN_RAN" = "yes" ] && [ "$GLYCIN_RC" -ne 0 ]; then
-    if echo "$GLYCIN_OUT" | grep -q "cannot open display"; then
-        echo "⚠️  Test 1 NOTE: Firefox offline smoke skipped (no usable display in sandbox)"
-    else
-        echo "❌ Test 1 FAILED: Firefox offline local-file open exited $GLYCIN_RC"
-        echo "$GLYCIN_OUT" | tail -n 40
-        FAILURES=$((FAILURES + 1))
-    fi
+    echo "❌ Test 1 FAILED: Firefox headless screenshot open exited $GLYCIN_RC"
+    echo "$GLYCIN_OUT" | tail -n 40
+    FAILURES=$((FAILURES + 1))
+elif [ "$GLYCIN_RAN" = "yes" ] && [ ! -s "$GLYCIN_SHOT" ]; then
+    echo "❌ Test 1 FAILED: Firefox headless screenshot missing/empty ($GLYCIN_SHOT)"
+    echo "$GLYCIN_OUT" | tail -n 40
+    FAILURES=$((FAILURES + 1))
+elif [ "$GLYCIN_RAN" = "yes" ] && ! python3 -c "b=open('$GLYCIN_SHOT','rb').read(8); exit(0 if b==b'\x89PNG\r\n\x1a\n' else 1)" 2>/dev/null; then
+    echo "❌ Test 1 FAILED: Firefox screenshot is not a PNG ($GLYCIN_SHOT)"
+    FAILURES=$((FAILURES + 1))
 else
     echo "✅ Test 1 PASSED: offline open succeeded (rc=$RC1), no /dev/shm leak, no Glycin channel error, wiped observed${GLYCIN_RAN:+, Firefox offline smoke ok}"
 fi
-rm -f /var/tmp/bb_acc_t1.png
+rm -f /var/tmp/bb_acc_t1.png "$GLYCIN_SHOT"
 echo ""
 
 # --- Test 2: Open a local HTML file online ---

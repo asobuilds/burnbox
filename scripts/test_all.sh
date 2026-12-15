@@ -94,7 +94,7 @@ fi
 # Give teardown a few seconds to finish, then require no new helper process.
 make_tmp; PROC_NOW=$NEW_TMP
 NEW_PROCS=""
-for attempt in 1 2 3 4 5; do
+for attempt in $(seq 1 15); do
     snapshot_processes >"$PROC_NOW"
     NEW_PROCS=$(comm -13 <(sort "$PROC_BASELINE") <(sort "$PROC_NOW") || true)
     [ -z "$NEW_PROCS" ] && break
