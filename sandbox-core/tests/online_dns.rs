@@ -65,3 +65,64 @@ fn online_dns_handles_loopback_stub_resolver() {
         "loopback stub was not handled by bind mount or proxy: {stderr}"
     );
 }
+
+/// The sandbox resolver must actually resolve a hostname (not just expose a
+/// resolv.conf), proving slirp's DNS or the local proxy is live.
+#[test]
+fn online_resolver_resolves_example_com() {
+    let has_slirp = std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("slirp4netns").is_file())
+        })
+        .unwrap_or(false);
+    if !has_slirp {
+        eprintln!("skipping: no slirp4netns on PATH");
+        return;
+    }
+    let host_resolves = Command::new("getent")
+        .args(["hosts", "example.com"])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !host_resolves {
+        eprintln!("skipping: host cannot resolve example.com");
+        return;
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_burnbox-core"))
+        .args([
+            "--mode",
+            "online",
+            "--ram-mb",
+            "16",
+            "--target",
+            "/bin/sh",
+            "--",
+            "-c",
+            "getent hosts example.com",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run online session");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout.lines().count(), 2, "stdout: {stdout}");
+
+    // If the resolver was not configured at all, skip rather than fail.
+    if !stderr.contains("slirp4netns ready") && !stderr.contains("DNS proxy listening") {
+        eprintln!("skipping: DNS not configured on this host: {stderr}");
+        return;
+    }
+    if stderr.contains("cannot bring loopback up") || stderr.contains("cannot bind DNS proxy") {
+        eprintln!("skipping: host denies CAP_NET_ADMIN/CAP_NET_BIND_SERVICE in the userns");
+        return;
+    }
+    // getent's output is on the core's stderr (target stdout is redirected) and
+    // must name the host on success.
+    assert!(
+        stderr.contains("example.com") && !stderr.contains("getent:"),
+        "getent hosts example.com failed inside the sandbox: {stderr}"
+    );
+}

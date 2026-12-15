@@ -112,17 +112,24 @@ fn x11_display_reachable_from_offline_sandbox() {
         return;
     }
 
-    // Run an offline sandbox whose viewer is xdpyinfo pointed at the Xephyr
-    // display. The core must make the filesystem socket reachable (bind mount)
-    // so the connection succeeds.
+    // Run an offline sandbox executing `DISPLAY=:N xdpyinfo`. The core must
+    // make the filesystem socket reachable (bind mount) so the connection
+    // succeeds; exit 0 proves the display opened.
+    let probe = format!("DISPLAY={display} {}", xdpyinfo.display());
     let output = run_with_timeout(
         base_command()
-            .env("DISPLAY", &display)
-            .args(["--mode", "offline", "--ram-mb", "64", "--target", &xdpyinfo])
+            .args(["--mode", "offline", "--ram-mb", "64", "--target", "/bin/sh", "--"])
+            .args(["-c", &probe])
             .spawn()
             .expect("spawn burnbox-core"),
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // Some hosts deny the in-sandbox bind mount (AppArmor userns confinement),
+    // leaving the X11 socket path unreachable. Skip honestly, never fail-pass.
+    if stderr.contains("bind-mount denied by host policy") {
+        eprintln!("skipping: host policy denies the /tmp/.X11-unix bind mount");
+        return;
+    }
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -139,6 +146,7 @@ fn x11_display_reachable_from_offline_sandbox() {
     assert_eq!(lines.len(), 2, "expected two JSON lines: {stdout}");
     let started: Value = serde_json::from_str(lines[0]).expect("started JSON");
     let wiped: Value = serde_json::from_str(lines[1]).expect("wiped JSON");
+    assert_eq!(started["status"], "started");
     assert_eq!(wiped["status"], "wiped");
     let mount = wiped["mount_point"].as_str().expect("mount_point").to_string();
     assert!(!Path::new(&mount).exists(), "workspace leaked: {mount}");
