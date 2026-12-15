@@ -9,7 +9,7 @@
 abi <abi/4.0>,
 include <tunables/global>
 
-profile burnbox-core /home/*/.local/bin/burnbox-core flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain) {
+profile burnbox-core /home/*/*/bin/burnbox-core flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain) {
   # Namespace and mount operations the sandbox performs.
   userns,
   mount,
