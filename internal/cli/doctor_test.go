@@ -133,6 +133,45 @@ func TestNetnsProbeWithRealCoreLeavesNoWorkspace(t *testing.T) {
 	assertNoNewWorkspaces(t, baseline, detail)
 }
 
+// TestAppArmorMountDeniedDetection: the attachment check must recognise the
+// core's /dev/shm fallback warning as a missing/unloaded profile and not treat
+// unrelated stderr lines as a mount denial.
+func TestAppArmorMountDeniedDetection(t *testing.T) {
+	if !appArmorMountDenied("burnbox-core: tmpfs mount denied by host policy; using /dev/shm RAM workspace fallback") {
+		t.Error("fallback warning must be detected as a mount denial")
+	}
+	if appArmorMountDenied("burnbox-core: landlock: ABI 8 active") {
+		t.Error("unrelated stderr must not be reported as a mount denial")
+	}
+}
+
+// TestAppArmorAttachmentProbeIsInformative: the probe runs against the real
+// core when built, never leaks its workspace, and either passes with probe
+// evidence or fails with explicit reload/verify-manually instructions.
+func TestAppArmorAttachmentProbeIsInformative(t *testing.T) {
+	core := repoFile(t, filepath.Join("bin", "burnbox-core"))
+	if _, err := os.Stat(core); err != nil {
+		t.Skipf("SKIP: burnbox-core not built: %v", err)
+	}
+	t.Setenv("PATH", filepath.Dir(core)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	baseline := burnboxWorkspaces(t)
+
+	ok, detail := checkAppArmorProfileAttachment()
+	assertNoNewWorkspaces(t, baseline, detail)
+	if ok {
+		if !strings.Contains(detail, "userns_create probe") && !strings.Contains(detail, "SKIP:") {
+			t.Fatalf("passing attachment check must mention the probe result: %q", detail)
+		}
+	} else {
+		if !strings.Contains(detail, "apparmor_parser -r") {
+			t.Fatalf("failing attachment check must include the reload command: %q", detail)
+		}
+		if os.Geteuid() != 0 && !strings.Contains(detail, "verify manually") {
+			t.Fatalf("unprivileged failing attachment check must include verify-manually instructions: %q", detail)
+		}
+	}
+}
+
 // TestProbeTeardownReportsSurvivingWorkspace: a core that ignores SIGTERM is
 // killed after the (shortened) timeout, and the surviving workspace is
 // reported as an error instead of being leaked silently.

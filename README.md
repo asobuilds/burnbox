@@ -120,20 +120,31 @@ cd burnbox && ./install.sh
 
 The tarball and `.deb` both contain `bin/burnbox` (Go) and `bin/burnbox-core` (Rust), plus the AppArmor profile (`packaging/apparmor/burnbox-core`; `/etc/apparmor.d/burnbox-core` in the `.deb`). `install.sh` copies them into `~/.local/bin`, registers the desktop entry and sets BurnBox as the default handler for PDF, ZIP, HTML, DOCX, `x-scheme-handler/http` and `x-scheme-handler/https`; no `sudo` is required. `release/SHA256SUMS` provides hashes for verifying downloaded artifacts.
 
-**AppArmor on Ubuntu 24.04+/26.04.** With `kernel.apparmor_restrict_unprivileged_userns=1` (the Ubuntu default), creating an unprivileged user namespace transitions the process into the `unprivileged_userns` AppArmor profile *unless a profile matches the executable path*; that generic profile denies the sandbox's mounts, so BurnBox degrades to the `/dev/shm` workspace without `/home` overlay or X11 re-attachment. The shipped `packaging/apparmor/burnbox-core` profile attaches to the core executable, uses `flags=(attach_disconnected, attach_disconnected.path=/tmp/.X11-unix/, complain)` (disconnected nsfs handles and the X11 socket dir stay reachable; complain mode logs rather than enforces) and is packaged in both the `.deb` (`/etc/apparmor.d/burnbox-core`, reloaded by the post-install script) and the `.tar.gz`. Install and reload it once:
+**AppArmor on Ubuntu 24.04+/26.04.** Ubuntu defaults to `kernel.apparmor_restrict_unprivileged_userns=1`, which transitions a process that creates an unprivileged user namespace into the generic `unprivileged_userns` profile *unless a profile matches the executable path*; that generic profile denies the sandbox's mounts and nsfs access, so BurnBox degrades to the `/dev/shm` workspace without `/home` overlay or X11 re-attachment. The supported configuration is the shipped minimal unconfined userns profile `packaging/apparmor/burnbox-core`:
+
+```apparmor
+abi <abi/4.0>,
+include <tunables/global>
+
+profile burnbox-core /home/*/**/burnbox-core flags=(unconfined) {
+  userns,
+}
+```
+
+It attaches to `burnbox-core` under `/home/*/**` (repository `bin/` and `~/.local/bin` installs) and grants only the `userns` transition rule. It is deliberately **unconfined**; a confined/enforcing profile is future work and is not claimed to be active. The profile is packaged in both the `.deb` (`/etc/apparmor.d/burnbox-core`, reloaded by the post-install script) and the `.tar.gz`. Install and reload it once:
 
 ```bash
 sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
 sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
 ```
 
-`install.sh` prints exactly these commands when it cannot load the profile itself (no root and no passwordless `sudo`). The profile attaches to `/home/*/*/bin/burnbox-core` (covering both `~/burnbox/bin` and `~/.local/bin`) and to `/usr/local/bin/burnbox-core` (the `.deb` location). `burnbox doctor` reports whether the userns/mount path works on the host.
+`install.sh` prints exactly these commands when it cannot load the profile itself (no root and no passwordless `sudo`). `scripts/verify_apparmor.sh` checks that the installed file matches the minimal profile and prints the same commands; run as root it reloads and verifies the loaded profile. `burnbox doctor` includes an `AppArmor profile attachment` check that runs a quick `userns_create` probe against `burnbox-core` and inspects `aa-status`/`dmesg` when readable; without root it prints a clear `verify manually` instruction.
 
 ### Command-line usage
 
 ```bash
 burnbox --version
-burnbox doctor                         # 8 host readiness checks
+burnbox doctor                         # 9 host readiness checks
 
 # Local file: staged inside the RAM workspace via --copy-in
 burnbox open report.pdf --offline --copy-in report.pdf --ram 256
@@ -160,7 +171,7 @@ burnbox kill <pid|burnbox-pid|path>   # SIGTERM to the parent → safe scrub
 
 `list` marks each workspace `[active]` or `[stale]` by probing the owner PID. `kill` only targets a PID that owns a live `/dev/shm/burnbox-<pid>` workspace **and** still runs a `burnbox-core` executable (`/proc/<pid>/exe`, the PID-reuse guard); it sends `SIGTERM`, and the core performs its signal-safe scrub and emits `wiped`. A stale or recycled PID is reported for manual cleanup rather than signalled blindly.
 
-`burnbox doctor` runs 8 host-readiness checks: AppArmor unprivileged userns (tmpfs mount probe), `CLONE_NEWNET`, Xephyr runnable plus X lock status (free / live pid / stale lock), seccomp availability, viewer on PATH, `/dev/shm` writability, slirp4netns availability, and a netns-access probe (spawns a short sandbox and opens the supervisor's `/proc/<pid>/ns/net`; it always scrubs its workspace before returning and reports a failure if teardown fails).
+`burnbox doctor` runs 9 host-readiness checks: AppArmor unprivileged userns (tmpfs mount probe), `CLONE_NEWNET`, Xephyr runnable plus X lock status (free / live pid / stale lock), seccomp availability, viewer on PATH, `/dev/shm` writability, slirp4netns availability, a netns-access probe (spawns a short sandbox and opens the supervisor's `/proc/<pid>/ns/net`; it always scrubs its workspace before returning and reports a failure if teardown fails), and an AppArmor profile-attachment probe (runs a quick `userns_create` probe against `burnbox-core`; checks `aa-status`/securityfs and `dmesg` when readable, otherwise prints `verify manually` instructions; a denied tmpfs mount fails with the exact reload commands).
 
 ### Right-click integration
 
@@ -200,6 +211,7 @@ go test ./... && go build -o bin/burnbox ./cmd/burnbox
 ./scripts/smoke_online.sh # sandboxed HTTP fetch through slirp4netns; honest SKIP if unavailable
 ./scripts/smoke_x11.sh    # Xephyr + xdpyinfo reachability; honest SKIP if Xephyr/xdpyinfo absent
 ./scripts/acceptance.sh   # real artifact / non-leak assertions with honest SKIPs (4/4 on a full host)
+./scripts/verify_apparmor.sh # check installed minimal AppArmor profile; root reloads and verifies
 ./scripts/release.sh      # Rust build+test → Go build+test → package → SHA256SUMS → advisory doctor
 ```
 
@@ -215,6 +227,8 @@ go test ./... && go build -o bin/burnbox ./cmd/burnbox
 - **Store-and-forward only for trusted input.** `--copy-in` deliberately rejects symlinks; it does not follow host links into the workspace.
 
 ## 9. Future Work
+
+- **AppArmor enforcing profile:** replace the minimal unconfined `userns` profile with a least-privilege enforcing profile that still permits only BurnBox's namespace, mount, nsfs and X11 operations. The shipped profile is intentionally unconfined and must not be described as enforcing.
 
 The cross-platform blueprint expands the same research problem to other isolation substrates:
 

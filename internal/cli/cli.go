@@ -868,6 +868,16 @@ func defaultDoctorCheckFunc() doctorCheckResult {
 		Details: netnsDetail,
 	})
 
+	// Check 9: is the minimal AppArmor userns profile attached to burnbox-core?
+	// Runs a quick userns_create probe and inspects aa-status/dmesg when
+	// readable; unprivileged hosts get an explicit "verify manually" note.
+	profileOK, profileDetail := checkAppArmorProfileAttachment()
+	results = append(results, doctorCheckResult{
+		Name:    "AppArmor profile attachment",
+		Passed:  profileOK,
+		Details: profileDetail,
+	})
+
 	// Print the results table
 	PrintDoctorResults(results)
 
@@ -1253,4 +1263,162 @@ func checkSlirpNetnsAccess() (ok bool, detail string) {
 		return true, "SKIP: host userns limit blocked uid/gid maps; netns probe inconclusive"
 	}
 	return false, fmt.Sprintf("%s NOT openable from parent: %v", netns, openErr)
+}
+
+// appArmorManualVerifyInstruction is the explicit fallback printed when
+// aa-status/dmesg cannot be inspected without root.
+const appArmorManualVerifyInstruction = "verify manually: sudo aa-status | grep burnbox-core; sudo dmesg | grep -i apparmor | tail"
+
+// readAppArmorRestrict reports the contents of
+// /proc/sys/kernel/apparmor_restrict_unprivileged_userns and whether Ubuntu's
+// unprivileged-userns restriction is active.
+func readAppArmorRestrict() (string, bool) {
+	data, err := os.ReadFile("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+	if err != nil {
+		return "unknown", false
+	}
+	val := strings.TrimSpace(string(data))
+	return val, val == "1"
+}
+
+// appArmorMountDenied reports whether the core's stderr shows that a host LSM
+// denied the private tmpfs mount (meaning the profile did not take effect and
+// the core fell back to /dev/shm).
+func appArmorMountDenied(stderr string) bool {
+	return strings.Contains(stderr, "tmpfs mount denied by host policy") ||
+		strings.Contains(stderr, "using /dev/shm RAM workspace fallback") ||
+		strings.Contains(stderr, "mount propagation could not be made private")
+}
+
+// appArmorProfileLoaded checks the host's loaded profile set for burnbox-core
+// via securityfs or aa-status. checked is false when the set cannot be read
+// without root.
+func appArmorProfileLoaded() (checked bool, loaded bool, source string) {
+	if data, err := os.ReadFile("/sys/kernel/security/apparmor/profiles"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "burnbox-core" {
+				return true, true, "securityfs"
+			}
+		}
+		return true, false, "securityfs"
+	}
+	statusPath, err := exec.LookPath("aa-status")
+	if err != nil {
+		if _, statErr := os.Stat("/usr/sbin/aa-status"); statErr == nil {
+			statusPath = "/usr/sbin/aa-status"
+		}
+	}
+	if statusPath != "" {
+		out, runErr := exec.Command(statusPath).CombinedOutput()
+		text := string(out)
+		lower := strings.ToLower(text)
+		if runErr == nil && !strings.Contains(lower, "not have enough privilege") &&
+			!strings.Contains(lower, "permission denied") {
+			return true, strings.Contains(text, "burnbox-core"), "aa-status"
+		}
+	}
+	return false, false, ""
+}
+
+// appArmorDmesgState reports whether dmesg is readable and, if so, whether it
+// contains an AppArmor denial for unprivileged userns/burnbox-core.
+func appArmorDmesgState() (readable bool, denied bool) {
+	out, err := exec.Command("dmesg").CombinedOutput()
+	if err != nil {
+		return false, false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		l := strings.ToLower(line)
+		if strings.Contains(l, "apparmor=\"denied\"") &&
+			(strings.Contains(l, "unprivileged_userns") ||
+				strings.Contains(l, "burnbox-core") ||
+				strings.Contains(l, "userns_create")) {
+			return true, true
+		}
+	}
+	return true, false
+}
+
+// runCoreUsernsProbe starts burnbox-core for a quick offline userns_create
+// probe targeting /bin/true, captures stderr, and reaps the process safely. A
+// surviving /dev/shm/burnbox-<pid> workspace is reported as a cleanup error.
+func runCoreUsernsProbe(core string) (stderr string, probeErr error, cleanupErr error) {
+	cmd := exec.Command(core, "--mode", "offline", "--ram-mb", "8", "--target", "/bin/true", "--")
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		return "", err, nil
+	}
+	workspace := filepath.Join(workspaceDir, fmt.Sprintf("burnbox-%d", cmd.Process.Pid))
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	select {
+	case probeErr = <-done:
+	case <-time.After(probeCleanupTimeout):
+		if err := stopProbeSession(cmd.Process, func() error { return <-done }, workspace); err != nil {
+			return stderrBuf.String(), nil, err
+		}
+		probeErr = fmt.Errorf("probe timed out after %s", probeCleanupTimeout)
+	}
+	if _, err := os.Stat(workspace); err == nil {
+		return stderrBuf.String(), probeErr, fmt.Errorf("workspace %s still present after probe", workspace)
+	}
+	return stderrBuf.String(), probeErr, nil
+}
+
+// checkAppArmorProfileAttachment confirms the minimal unconfined userns
+// profile is effective for burnbox-core. It runs a quick userns_create probe
+// and checks the profile set / dmesg when readable; if that requires root it
+// prints a clear "verify manually" instruction. A tmpfs mount denied during
+// the probe is an explicit failure naming the reload commands.
+func checkAppArmorProfileAttachment() (bool, string) {
+	restrictVal, _ := readAppArmorRestrict()
+	core := resolveCorePath()
+	if _, err := os.Stat(core); err != nil {
+		return true, fmt.Sprintf("SKIP: burnbox-core not found at %s; %s", core, appArmorManualVerifyInstruction)
+	}
+
+	stderrText, probeErr, cleanupErr := runCoreUsernsProbe(core)
+	if cleanupErr != nil {
+		return false, fmt.Sprintf("userns_create probe cleanup FAILED: %v; remove any /dev/shm/burnbox-* workspace and %s", cleanupErr, appArmorManualVerifyInstruction)
+	}
+
+	loadedChecked, loaded, loadedSource := appArmorProfileLoaded()
+	dmesgReadable, dmesgDenied := appArmorDmesgState()
+
+	parts := []string{
+		fmt.Sprintf("userns_create probe on %s (kernel.apparmor_restrict_unprivileged_userns=%s)", core, restrictVal),
+	}
+	if loadedChecked {
+		if loaded {
+			parts = append(parts, loadedSource+" lists burnbox-core profile")
+		} else {
+			parts = append(parts, loadedSource+" does not list burnbox-core profile")
+		}
+	}
+	if dmesgReadable {
+		if dmesgDenied {
+			parts = append(parts, "dmesg shows an AppArmor userns denial")
+		} else {
+			parts = append(parts, "dmesg readable: no recent AppArmor userns denial")
+		}
+	}
+
+	if appArmorMountDenied(stderrText) {
+		parts = append(parts, "tmpfs mount denied: AppArmor profile not attached/loaded")
+		parts = append(parts, "reload: sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core && sudo apparmor_parser -r /etc/apparmor.d/burnbox-core")
+		if !loadedChecked || !dmesgReadable {
+			parts = append(parts, appArmorManualVerifyInstruction)
+		}
+		return false, strings.Join(parts, "; ")
+	}
+	if probeErr != nil {
+		return true, fmt.Sprintf("SKIP: userns_create probe on %s could not create a sandbox (%v); %s", core, probeErr, appArmorManualVerifyInstruction)
+	}
+	parts = append(parts, "private tmpfs mount succeeded")
+	if !loadedChecked || !dmesgReadable {
+		parts = append(parts, appArmorManualVerifyInstruction)
+	}
+	return true, strings.Join(parts, "; ")
 }
