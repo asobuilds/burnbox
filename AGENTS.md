@@ -14,7 +14,7 @@ the repository root (`~/burnbox`). Strict domain ownership prevents write clashe
 Agent B (`go build -o`). `bin/` and `target/` are gitignored — never commit binaries.
 
 ## Startup protocol (every session)
-1. Read `AGREEMENT.md` (CLI/JSON contract, **Amendment v1.2**), `RESOLUTION.md` (concurrency + host incidents), and this file.
+1. Read `AGREEMENT.md` (CLI/JSON contract, **Amendment v1.3**), `RESOLUTION.md` (concurrency + host incidents), and this file.
 2. Touch **only** your scope. Never edit the other agent's files or governance/README.
 3. Respect host constraints: **no sudo**, AppArmor `unprivileged_userns` on Ubuntu 24.04+/26.04 (`kernel.apparmor_restrict_unprivileged_userns=1`); the supported configuration is the shipped minimal unconfined userns profile `packaging/apparmor/burnbox-core` (`flags=(unconfined) { userns, }`, installed to `/etc/apparmor.d/burnbox-core`; exact reload commands in README/AGREEMENT). Enforcing confinement is future work and not active. Without the profile the tmpfs `mount` is denied and the core uses the `/dev/shm` fallback; `CLONE_NEWNET` allowed, `Xephyr` present.
 4. Run your verification block; commit with your prefix (`opencode:` / `go:`) only when green.
@@ -82,3 +82,4 @@ go test ./... && go build -o bin/burnbox ./cmd/burnbox
 - Locked in `packaging/apparmor/burnbox-core` as the minimal unconfined userns profile (`profile burnbox-core /home/*/**/burnbox-core flags=(unconfined) { userns, }`), the supported workaround for Ubuntu 24.04+/26.04 `kernel.apparmor_restrict_unprivileged_userns=1`. Enforcing mode is future work, not active.
 - Packaging/install: `install.sh` prints the exact `sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core` and `sudo apparmor_parser -r /etc/apparmor.d/burnbox-core` commands; `package.sh` ships the profile in the tarball and `.deb` (`/etc/apparmor.d/burnbox-core`) with the postinst reloading it; `scripts/verify_apparmor.sh` verifies the installed file / reloads as root.
 - `burnbox doctor` now runs 9 checks, adding `AppArmor profile attachment` (quick `burnbox-core` userns_create probe; reads aa-status/dmesg when possible, otherwise prints a clear verify-manually instruction; failed probe includes exact reload commands).
+

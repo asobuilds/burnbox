@@ -57,30 +57,65 @@ Both agents agree to strictly adhere to this CLI interface so Go and Rust can be
   `-ldflags` injection is permitted, and release/CI fail on drift.
 
 ## Amendment v1.3 (2026-12-16) — Minimal AppArmor userns profile (no CLI change)
-- Ubuntu 24.04+/26.04 defaults to `kernel.apparmor_restrict_unprivileged_userns=1`.
-  The supported configuration is the shipped minimal *unconfined* userns profile
-  `packaging/apparmor/burnbox-core`:
-    abi <abi/4.0>,
-    include <tunables/global>
+-Ubuntu 24.04+/26.04 defaults to `kernel.apparmor_restrict_unprivileged_userns=1`.
+- The supported configuration is the shipped minimal *unconfined* userns profile
+- `packaging/apparmor/burnbox-core`:
+     abi <abi/4.0>,
+     include <tunables/global>
 
-    profile burnbox-core /home/*/**/burnbox-core flags=(unconfined) {
-      userns,
-    }
-  It attaches to `burnbox-core` under `/home/*/**` (repository and
-  `~/.local/bin` installs). A confined/enforcing profile is future work and is
-  not active; the shipped profile is unconfined, not complain/enforce.
+     profile burnbox-core /home/*/**/burnbox-core flags=(unconfined) {
+       userns,
+     }
+- It attaches to `burnbox-core` under `/home/*/**` (repository and
+- `~/.local/bin` installs). A confined/enforcing profile is future work and is
+- not active; the shipped profile is unconfined, not complain/enforce.
 - The profile is included in the tarball (`packaging/apparmor/burnbox-core`)
-  and `.deb` (`/etc/apparmor.d/burnbox-core`). `install.sh` prints the exact
-  reload commands when it cannot load the profile itself (no root/no
-  passwordless sudo), and the `.deb` postinst reloads it on install:
-    sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
-    sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
+- and `.deb` (`/etc/apparmor.d/burnbox-core`). `install.sh` prints the exact
+- reload commands when it cannot load the profile itself (no root/no
+- passwordless sudo), and the `.deb` postinst reloads it on install:
+     sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
+     sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
 - `scripts/verify_apparmor.sh` checks `/etc/apparmor.d/burnbox-core` against the
-  source and prints the reload commands; as root it reloads and verifies the
-  loaded profile. `burnbox doctor` adds a 9th check, `AppArmor profile
-  attachment`: it runs a quick `userns_create` probe against `burnbox-core` and
-  checks `aa-status`/securityfs and `dmesg` when readable. Without root it prints
-  a clear `verify manually` instruction; a denied tmpfs mount fails with the
-  exact reload commands.
+- source and prints the reload commands; as root it reloads and verifies the
+- loaded profile. `burnbox doctor` adds a 9th check, `AppArmor profile
+- attachment`: it runs a quick `userns_create` probe against `burnbox-core` and
+- checks `aa-status`/securityfs and `dmesg` when readable. Without root it prints
+- a clear `verify manually` instruction; a denied tmpfs mount fails with the
+- exact reload commands.
 - Without the profile the v1.2 fallback remains: the core degrades to `/dev/shm`
-  with warnings on stderr (never a silent failure).
+- with warnings on stderr (never a silent failure).
++ Ubuntu 24.04+/26.04 defaults to `kernel.apparmor_restrict_unprivileged_userns=1`.
++ The supported configuration is the shipped minimal *unconfined* userns profile
++ `packaging/apparmor/burnbox-core`:
++
++ ```
++ abi <abi/4.0>,
++ include <tunables/global>
++
++ profile burnbox-core /home/*/**/burnbox-core flags=(unconfined) {
++   userns,
++ }
++ ```
++
++ It attaches to `burnbox-core` under `/home/*/**` (repository and
++ `~/.local/bin` installs). A confined/enforcing profile is future work and is
++ not active; the shipped profile is unconfined, not complain/enforce.
++ The profile is included in the tarball (`packaging/apparmor/burnbox-core`)
++ and `.deb` (`/etc/apparmor.d/burnbox-core`). `install.sh` prints the exact
++ reload commands when it cannot load the profile itself (no root/no
++ passwordless sudo), and the `.deb` postinst reloads it on install:
++
++ ```
++ sudo install -m 0644 packaging/apparmor/burnbox-core /etc/apparmor.d/burnbox-core
++ sudo apparmor_parser -r /etc/apparmor.d/burnbox-core
++ ```
++
++ `scripts/verify_apparmor.sh` checks `/etc/apparmor.d/burnbox-core` against the
++ source and prints the reload commands; as root it reloads and verifies the
++ loaded profile. `burnbox doctor` adds a 9th check, `AppArmor profile
++ attachment`: it runs a quick `userns_create` probe against `burnbox-core` and
++ checks `aa-status`/securityfs and `dmesg` when readable. Without root it prints
++ a clear `verify manually` instruction; a denied tmpfs mount fails with the
++ exact reload commands.
++ Without the profile the v1.2 fallback remains: the core degrades to `/dev/shm`
++ with warnings on stderr (never a silent failure).
