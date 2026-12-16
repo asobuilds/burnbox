@@ -213,6 +213,22 @@ go test ./... && go build -o bin/burnbox ./cmd/burnbox
 ./scripts/acceptance.sh   # real artifact / non-leak assertions with honest SKIPs (4/4 on a full host)
 ./scripts/verify_apparmor.sh # check installed minimal AppArmor profile; root reloads and verifies
 ./scripts/release.sh      # Rust build+test → Go build+test → package → SHA256SUMS → advisory doctor
+
+### Verifying published artifacts
+
+The release pipeline generates `release/SHA256SUMS` containing SHA-256 hashes for
+each published artifact (`.deb` and `.tar.gz`).  Users can verify downloaded files
+with:
+
+```bash
+sha256sum burnbox_1.0.2_amd64.tar.gz
+# compare with: grep burnbox_1.0.2_amd64.tar.gz release/SHA256SUMS
+
+# Optional minisign verification
+# If the Director has configured MINISIGN_KEY, the release signature is at
+# `release/SHA256SUMS.minisig` and can be verified with:
+#   minisign -v -p release/SHA256SUMS.minisig
+```
 ```
 
 ## 8. Scope and Limitations

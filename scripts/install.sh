@@ -57,4 +57,23 @@ if [ -f "$APPARMOR_PROFILE" ]; then
 fi
 
 echo "BurnBox installed to ~/.local/bin and registered as a safe 'Open With' handler."
+
+# If SHA256SUMS is present next to the installer, verify the tarball's hash.
+RELEASE_DIR="$PROJECT_DIR/../release"
+if [ -f "$RELEASE_DIR/SHA256SUMS" ]; then
+    echo "Verifying downloaded artifacts against SHA256SUMS..."
+    # The installer is run from the extracted tarball directory; the tarball name
+    # pattern is burnbox_<version>_<arch>.tar.gz
+    TARBALL=$(ls "$RELEASE_DIR"/burnbox_*.tar.gz 2>/dev/null | head -1)
+    if [ -n "$TARBALL" ]; then
+        EXPECTED=$(grep "$(basename "$TARBALL")" "$RELEASE_DIR/SHA256SUMS" | awk '{print $1}')
+        ACTUAL=$(sha256sum "$TARBALL" | awk '{print $1}')
+        if [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ]; then
+            echo "✅ Verification passed: $TARBALL hash matches SHA256SUMS"
+        else
+            echo "⚠️  Verification failed: $TARBALL hash does not match SHA256SUMS (expected: $EXPECTED, actual: $ACTUAL)"
+        fi
+    fi
+fi
+
 echo "💡 Recommendation: Run 'burnbox doctor' to verify your host setup is suitable for sandboxing."

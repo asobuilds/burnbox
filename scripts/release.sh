@@ -88,6 +88,24 @@ cat "$RELEASE_DIR/SHA256SUMS"
 echo "Generated: $RELEASE_DIR/SHA256SUMS"
 echo ""
 
+# --- Step 4c: Sign SHA256SUMS (optional) ---
+# If a signing key is configured via MINISIGN_KEY or COSIGN_KEY, sign the
+# SHA256SUMS file.  Otherwise print a SKIP and continue (no secret keys are
+# generated or committed).
+if [ -n "${MINISIGN_KEY:-}" ]; then
+    echo "=== Step 4c: Signing SHA256SUMS with minisign ==="
+    minisign -s "$MINISIGN_KEY" -p release/SHA256SUMS \
+        -o release/SHA256SUMS.minisig 2>/dev/null || \
+        echo "WARNING: minisign signing failed; proceeding without signature"
+elif [ -n "${COSIGN_KEY:-}" ]; then
+    echo "=== Step 4c: Signing SHA256SUMS with cosign ==="
+    cosign sign --key "$COSIGN_KEY" release/SHA256SUMS 2>/dev/null || \
+        echo "WARNING: cosign signing failed; proceeding without signature"
+else
+    echo "=== Step 4c: Skipping SHA256SUMS signature (no signing key configured) ==="
+    echo "Set MINISIGN_KEY or COSIGN_KEY to enable signing."
+fi
+
 # --- Step 5: Doctor check (ADVISORY - does not fail the build) ---
 echo "=== Step 5: Running burnbox doctor (advisory) ==="
 DOCTOR_EXIT=0
