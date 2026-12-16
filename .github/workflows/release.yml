@@ -13,8 +13,24 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
       - name: Build and package
         run: ./scripts/release.sh
+
+      - name: Clear stale asset-less release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          ASSETS=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" \
+            --jq '.assets | length' 2>/dev/null || echo "missing")
+          if [ "$ASSETS" = "0" ]; then
+            echo "Deleting empty release for $TAG (tag kept)"
+            gh release delete "$TAG" --yes
+          else
+            echo "No empty release to clear (assets=$ASSETS)"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -22,5 +38,6 @@ jobs:
             release/burnbox_*.deb
             release/burnbox_*.tar.gz
             release/SHA256SUMS
+          fail_on_unmatched_files: true
           generate_release_notes: true
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') }}
