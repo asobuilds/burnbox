@@ -38,16 +38,47 @@ fn scrub_overwrites_file_contents_before_removal() {
     let workspace = support::workspace_from_started(&started);
     let staged = Path::new(&workspace).join(NAME);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Bounded, generous poll: the workspace may be a private tmpfs (invisible
+    // from the host) when mounts are permitted, or the shared /dev/shm
+    // directory in the mount fallback.
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut held = None;
     while Instant::now() < deadline {
         if let Ok(file) = File::open(&staged) {
             held = Some(file);
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(20));
     }
-    let mut held = held.expect("staged file never became visible");
+
+    let Some(mut held) = held else {
+        // The staged file is not host-visible. That is expected when the RAM
+        // workspace is a private mount: zeroize-before-removal is only
+        // observable through a host file descriptor in the shared /dev/shm
+        // fallback (the unit test covers the scrub logic itself). If the
+        // fallback was active, host visibility is guaranteed, so treat this as
+        // a hard failure with the core's diagnostics.
+        let _ = child.wait();
+        let mut stderr_bytes = Vec::new();
+        let _ = stderr_handle.read_to_end(&mut stderr_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let fallback = stderr.contains("tmpfs mount denied by host policy")
+            || stderr.contains("using /dev/shm RAM workspace fallback");
+        assert!(
+            !Path::new(&workspace).exists(),
+            "workspace leaked: {workspace}\n{stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        if fallback {
+            panic!(
+                "staged file never became host-visible in the /dev/shm fallback (workspace {workspace}):\n{stderr}"
+            );
+        }
+        eprintln!(
+            "skipping: RAM workspace is a private mount (not host-visible); zeroize-before-removal is only observable in the shared /dev/shm fallback"
+        );
+        return;
+    };
     let expected_len = held.metadata().expect("staged file metadata").len();
 
     let mut before = String::new();

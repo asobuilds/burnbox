@@ -144,8 +144,11 @@ fn allowed_syscalls() -> Vec<libc::c_long> {
         // Snap's setuid helpers read the full real/effective/saved ID set.
         libc::SYS_getresuid,
         libc::SYS_getresgid,
-        // Snap checks its confinement with a read-only capability query.
+        // Snap checks its confinement with a read-only capability query, and
+        // Firefox's content sandbox drops capabilities with capset. A target
+        // can only modify its own (user-namespace-bounded) capability sets.
         libc::SYS_capget,
+        libc::SYS_capset,
         libc::SYS_gettid,
         libc::SYS_execve,
         libc::SYS_exit,
@@ -165,8 +168,7 @@ fn allowed_syscalls() -> Vec<libc::c_long> {
         libc::SYS_tgkill,
         // Firefox's content sandbox calls unshare(CLONE_NEWPID). Namespace
         // creation cannot restore privileges or escape the mount restrictions
-        // already enforced, so it is allowed; setns/chroot/pivot_root stay
-        // killed.
+        // already enforced, so it is allowed; setns/pivot_root stay killed.
         libc::SYS_unshare,
         libc::SYS_setsid,
         libc::SYS_setpgid,
@@ -191,6 +193,11 @@ fn allowed_syscalls() -> Vec<libc::c_long> {
         libc::SYS_getdents64,
         libc::SYS_getcwd,
         libc::SYS_chdir,
+        // Firefox's content sandbox calls chroot("/proc/self/fdinfo") as a
+        // confinement step. It only changes the caller's own root inside its
+        // existing namespaces and cannot escape Landlock, seccomp or
+        // no_new_privs, so it is safe to allow.
+        libc::SYS_chroot,
         libc::SYS_fchmod,
         libc::SYS_fchown,
         libc::SYS_umask,

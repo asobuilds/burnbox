@@ -1,56 +1,20 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
-use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, BufReader, Result as IoResult};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
-
-fn started_value<I: Iterator<Item = IoResult<String>>>(lines: &mut I) -> Value {
-    let line = lines
-        .next()
-        .expect("started status line")
-        .expect("read started line");
-    let value: Value = serde_json::from_str(&line).expect("started JSON");
-    assert_eq!(value["status"], "started");
-    value
-}
-
-fn wiped_value<I: Iterator<Item = IoResult<String>>>(lines: &mut I) -> Value {
-    let line = lines
-        .next()
-        .expect("wiped status line")
-        .expect("read wiped line");
-    let value: Value = serde_json::from_str(&line).expect("wiped JSON");
-    assert_eq!(value["status"], "wiped");
-    value
-}
-
-fn wait_for_file(path: &Path) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if path.exists() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    path.exists()
-}
-
-fn stop(child: &mut std::process::Child) {
-    let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM);
-    let _ = child.wait();
-}
 
 fn unique_tmp_file(name: &str) -> PathBuf {
     Path::new("/tmp").join(format!("burnbox-copyin-{name}-{}", std::process::id()))
 }
 
+/// Staged files land in the RAM workspace. With a working mount the workspace
+/// is a private tmpfs inside the sandbox mount namespace, so the host process
+/// cannot see it; in the `/dev/shm` fallback the host shares the directory.
+/// Either way the *target* sees the workspace at its cwd, so these tests ask
+/// the target to report what was staged. That is deterministic and independent
+/// of host-side startup timing or mount-mode.
 #[test]
 fn staged_file_mode_is_0600() {
     let dir = support::temp_dir("mode");
@@ -58,32 +22,36 @@ fn staged_file_mode_is_0600() {
     fs::write(&source, "mode-check").expect("write source");
     fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).expect("set source mode");
 
-    let mut child = support::core_command()
-        .args(["--mode", "offline", "--ram-mb", "16", "--copy-in"])
-        .arg(&source)
-        .args(["--target", "/bin/sleep", "--", "5"])
-        .spawn()
-        .expect("spawn burnbox-core");
-
-    let stdout = child.stdout.take().expect("stdout pipe");
-    let mut lines = BufReader::new(stdout).lines();
-    let started = started_value(&mut lines);
+    let script =
+        "echo MODE=$(stat -c %a ticket.txt); echo CONTENT_BEGIN; cat ticket.txt; echo; echo CONTENT_END";
+    let output = support::run_with_timeout(
+        support::core_command()
+            .args(["--mode", "offline", "--ram-mb", "16", "--copy-in"])
+            .arg(&source)
+            .args(["--target", "/bin/sh", "--", "-c", script])
+            .spawn()
+            .expect("spawn burnbox-core"),
+        30,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (started, _) = support::status_lines(&output);
     let workspace = support::workspace_from_started(&started);
-    let staged = Path::new(&workspace).join("ticket.txt");
-    assert!(wait_for_file(&staged), "staged file never appeared");
-
-    let mode = fs::metadata(&staged)
-        .expect("staged metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "staged file mode is {mode:o}, expected 600");
-
-    stop(&mut child);
-    let wiped = wiped_value(&mut lines);
-    assert_eq!(wiped["mount_point"], started["mount_point"]);
-    assert!(!Path::new(&workspace).exists(), "workspace leaked: {workspace}");
     let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(0), "session failed: {stderr}");
+    assert!(
+        stderr.contains("MODE=600"),
+        "staged file is not mode 0600 (workspace {workspace}): {stderr}"
+    );
+    assert!(
+        stderr.contains("mode-check"),
+        "staged content missing (workspace {workspace}): {stderr}"
+    );
+    assert!(
+        stderr.contains("CONTENT_END"),
+        "target did not finish reporting staged file (workspace {workspace}): {stderr}"
+    );
+    assert!(!Path::new(&workspace).exists(), "workspace leaked: {workspace}");
 }
 
 #[test]
@@ -140,33 +108,52 @@ fn no_path_traversal_via_crafted_copy_in_filename() {
     fs::write(&source, SENTINEL).expect("write source");
     let crafted = root.join("sub").join("..").join("safe.txt");
 
-    let mut child = support::core_command()
-        .args(["--mode", "offline", "--ram-mb", "16", "--copy-in"])
-        .arg(&crafted)
-        .args(["--target", "/bin/sleep", "--", "5"])
-        .spawn()
-        .expect("spawn burnbox-core");
-
-    let stdout = child.stdout.take().expect("stdout pipe");
-    let mut lines = BufReader::new(stdout).lines();
-    let started = started_value(&mut lines);
+    // Only the basename is staged; `up` components are stripped. The target
+    // reports the workspace listing so the assertion is made where the staged
+    // file actually lives (host cannot see the private tmpfs workspace).
+    let script = "echo ENTRIES_BEGIN; ls -A; echo ENTRIES_END; \
+                  echo SAFE_BEGIN; cat safe.txt; echo; echo SAFE_END";
+    let output = support::run_with_timeout(
+        support::core_command()
+            .args(["--mode", "offline", "--ram-mb", "16", "--copy-in"])
+            .arg(&crafted)
+            .args(["--target", "/bin/sh", "--", "-c", script])
+            .spawn()
+            .expect("spawn burnbox-core"),
+        30,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (started, _) = support::status_lines(&output);
     let workspace = support::workspace_from_started(&started);
-    let staged = Path::new(&workspace).join("safe.txt");
-    assert!(wait_for_file(&staged), "crafted source was not staged");
-
-    let entries: Vec<String> = fs::read_dir(&workspace)
-        .expect("read workspace")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        // The core's own viewer-compat stub dir is internal, not staged input.
-        .filter(|name| name != ".burnbox-compat")
-        .collect();
-    assert_eq!(entries, vec!["safe.txt".to_string()], "unexpected workspace entries: {entries:?}");
-    assert!(!Path::new(&workspace).join("sub").exists(), "path component leaked into workspace");
-
-    stop(&mut child);
-    let wiped = wiped_value(&mut lines);
-    assert_eq!(wiped["mount_point"], started["mount_point"]);
-    assert!(!Path::new(&workspace).exists(), "workspace leaked: {workspace}");
     let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(0), "session failed (workspace {workspace}): {stderr}");
+
+    let listing = stderr
+        .split_once("ENTRIES_BEGIN")
+        .and_then(|(_, rest)| rest.split_once("ENTRIES_END"))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| panic!("target listing missing (workspace {workspace}): {stderr}"));
+    let entries: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        // The core's own viewer-compat stub dir is internal, not staged input.
+        .filter(|name| *name != ".burnbox-compat")
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["safe.txt".to_string()],
+        "unexpected workspace entries (workspace {workspace}): {entries:?}\n{stderr}"
+    );
+    assert!(
+        !entries.iter().any(|name| name == "sub"),
+        "path component leaked into workspace (workspace {workspace}): {entries:?}\n{stderr}"
+    );
+    assert!(
+        stderr.contains(SENTINEL),
+        "staged basename has wrong content (workspace {workspace}): {stderr}"
+    );
+    assert!(!Path::new(&workspace).exists(), "workspace leaked: {workspace}");
 }

@@ -10,8 +10,10 @@
 //! - full (all handled) access on the RAM workspace, the only writable area;
 //! - read/execute on the runtime trees a viewer needs to load and render;
 //! - read/write on the basic device nodes (and read/ioctl on `/dev/dri`);
-//! - read on `/proc` (needed by multi-process viewers; a fresh namespaced mount
-//!   is fully isolated, a host `/proc` only exposes same-user metadata);
+//! - read/write on `/proc` (multi-process viewers read their children's
+//!   `/proc/self`, and Firefox's content sandbox writes `/proc/self/uid_map`
+//!   while creating its nested user namespace; a fresh namespaced mount only
+//!   exposes sandbox processes, a host `/proc` only same-user metadata);
 //! - read on `/sys` device/bus/class metadata;
 //! - the X11 socket directory, online resolver config, and write-only access to
 //!   an explicit `--screenshot` output directory.
@@ -73,8 +75,9 @@ pub struct Config<'a> {
     /// Online mode: allow the sandbox resolver configuration.
     pub online: bool,
     /// A fresh PID-namespaced procfs was mounted. When false the host `/proc`
-    /// stays visible (mount fallback); it is still granted read so multi-process
-    /// viewers can read their own children's `/proc/self`, and the caller is
+    /// stays visible (mount fallback); it is still granted read/write so
+    /// multi-process viewers can read their own children's `/proc/self` and
+    /// write their nested-namespace `/proc/self/uid_map`, and the caller is
     /// warned about the residual exposure.
     pub proc_mounted: bool,
     /// Output directories an explicit viewer artifact (`--screenshot`) will be
@@ -329,11 +332,17 @@ fn enforce(cfg: &Config<'_>, abi: i32) -> Result<(), String> {
 
     // procfs: a fresh PID-namespaced mount only exposes sandbox processes.
     // Multi-process viewers (Firefox/Chromium) additionally read their own
-    // children's /proc/self, so the whole tree is granted in the mount fallback
-    // too. The confidentiality goal (host $HOME and profiles) is unaffected;
-    // a host /proc only exposes same-user process metadata, and the caller
-    // warns about it when no fresh procfs could be mounted.
-    rules.add(Path::new("/proc"), read_access())?;
+    // children's /proc/self and Firefox's content sandbox writes
+    // /proc/self/uid_map for its nested user namespace, so the whole tree is
+    // granted read/write in the mount fallback too. Procfs writes are
+    // self-scoped (or require global-root ownership the target lacks), so the
+    // confidentiality goal (host $HOME and profiles) is unaffected; a host
+    // /proc only exposes same-user process metadata, and the caller warns
+    // about it when no fresh procfs could be mounted.
+    rules.add(
+        Path::new("/proc"),
+        read_access() | ACCESS_FS_WRITE_FILE,
+    )?;
     if !cfg.proc_mounted {
         eprintln!(
             "burnbox-core: warning: landlock grants host /proc in mount fallback (same-user process metadata visible)"
