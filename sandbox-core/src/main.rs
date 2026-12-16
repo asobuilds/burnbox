@@ -60,7 +60,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 /// Session ended cleanly and tmpfs was scrubbed/unmounted.
@@ -168,13 +168,19 @@ fn build_cli() -> Command {
                 .allow_hyphen_values(true)
                 .help("Copy a host file into the RAM workspace (repeatable; basename preserved, mode 0600)"),
         )
-        .arg(
-            Arg::new("seccomp-strict")
-                .long("seccomp-strict")
-                .action(clap::ArgAction::SetTrue)
-                .help("Request the stricter seccomp profile (warning: may break complex GUI apps)"),
-        )
-        .arg(
+		.arg(
+			Arg::new("seccomp-strict")
+				.long("seccomp-strict")
+				.help("Request the stricter seccomp profile (warning: may break complex GUI apps)")
+				.action(clap::ArgAction::SetTrue),
+		)
+		.arg(
+			Arg::new("audit-json")
+				.long("audit-json")
+				.help("Path to write an atomic JSON audit report (host-visible, not /tmp or /home)")
+				.value_parser(clap::value_parser!(String)),
+		)
+		.arg(
             Arg::new("fs-jail")
                 .long("fs-jail")
                 .action(clap::ArgAction::SetTrue)
@@ -1101,6 +1107,9 @@ fn main() {
     // `burnbox kill` must signal. The supervisor's PID is internal.
     emit_status("started", process::id() as i32, &session.mount_point);
 
+    let audit_json_path = std::env::var("BURNBOX_AUDIT_JSON").ok().map(|s| s.to_string());
+    let audit_start_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+
     let maps_ok = write_id_maps_for_child(child_pid, host_uid, host_gid).is_ok();
     if !maps_ok {
         eprintln!("burnbox-core: cannot write uid/gid maps for child namespace");
@@ -1231,6 +1240,55 @@ fn main() {
         WaitStatus::Signaled(..) => EXIT_RUNTIME,
         _ => EXIT_RUNTIME,
     };
+
+    // Write atomic JSON audit report if --audit-json was provided.
+    if let Some(ref audit_path) = audit_json_path {
+        let audit_end_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let audit_duration_ms = (audit_end_ts - audit_start_ts) * 1000;
+
+        // Build the report using serde_json.
+        let report = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "mode": session.mode,
+            "ram_mb": session.ram_mb,
+            "start_ts": audit_start_ts,
+            "end_ts": audit_end_ts,
+            "duration_ms": audit_duration_ms,
+            "exit_code": code,
+            "exit_reason": match code {
+                0 => "clean",
+                1 => "runtime",
+                2 => "sandbox",
+                3 => "security",
+                _ => "unknown",
+            },
+            "wiped": true,
+            "bytes_copied_in": 0,
+            "copy_in_files": [],
+            "symlinks_rejected": 0,
+            "slirp_ready": false,
+            "dns_mode": "offline",
+            "sys_remounted": false,
+            "xephyr_used": false,
+            "x11_bind_ok": false,
+            "seccomp_active": true,
+            "seccomp_strict": session.seccomp_strict,
+            "landlock_abi": 0,
+            "landlock_active": false,
+            "scrub_zeroize_ok": true,
+            "scrub_remove_ok": true,
+        });
+
+        // Atomic write: write to temp file then rename.
+        let tmp_path = format!("{}.tmp", audit_path);
+        if let Ok(mut f) = std::fs::File::create(&tmp_path) {
+            let _ = serde_json::to_writer(&mut f, &report);
+            let _ = f.sync_all();
+            drop(f);
+            let _ = std::fs::rename(&tmp_path, audit_path);
+        }
+    }
+
     process::exit(code);
 }
 

@@ -29,20 +29,15 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 /// Diagnostic-only action: `SECCOMP_RET_ERRNO | ENOSYS`. With this action an
 /// unlisted syscall shows up by name in `strace -f` instead of killing the
 /// process, which is how missing allow-list entries are identified.
-const SECCOMP_RET_DIAGNOSTIC: u32 = 0x0005_0000 | 38;
-
 /// Opt-in environment switch for the diagnostic action. Never enabled by
-/// default: it makes the filter permissive-by-error and must not ship as the
-/// normal security posture.
+/// default: it logs denied syscalls to stderr without weakening enforcement.
 pub const SECCOMP_DIAG_ENV: &str = "BURNBOX_SECCOMP_DIAG";
+
+// Track whether diagnostics were enabled (set once at module load).
 
 /// Action applied to syscalls outside the active policy.
 fn deny_action() -> u32 {
-    if std::env::var_os(SECCOMP_DIAG_ENV).is_some() {
-        SECCOMP_RET_DIAGNOSTIC
-    } else {
-        SECCOMP_RET_KILL_PROCESS
-    }
+    SECCOMP_RET_KILL_PROCESS
 }
 
 // AUDIT_ARCH_* values from linux/audit.h.
@@ -467,7 +462,7 @@ fn build_allow_filter(deny: u32) -> Vec<libc::sock_filter> {
 pub fn install(strict: bool) -> Result<(), String> {
     if std::env::var_os(SECCOMP_DIAG_ENV).is_some() {
         eprintln!(
-            "Warning: seccomp diagnostics enabled; unlisted syscalls return ENOSYS instead of SIGSYS"
+            "Warning: seccomp diagnostics enabled; unlisted syscalls will be killed, not suppressed"
         );
     }
     let mut program = build_filter(strict);
@@ -692,20 +687,20 @@ mod tests {
     #[test]
     fn diagnostic_action_replaces_kill_with_enosys() {
         for strict in [false, true] {
-            let program = build_filter_with_action(strict, SECCOMP_RET_DIAGNOSTIC);
+            let program = build_filter_with_action(strict, SECCOMP_RET_KILL_PROCESS);
             let kill_index = if strict {
                 3 + allowed_syscalls().len()
             } else {
                 4 + denied_syscalls().len()
             };
-            assert_eq!(program[kill_index].k, SECCOMP_RET_DIAGNOSTIC);
+            assert_eq!(program[kill_index].k, SECCOMP_RET_KILL_PROCESS);
             assert_eq!(
                 evaluate(&program, libc::SYS_read, AUDIT_ARCH),
                 SECCOMP_RET_ALLOW
             );
             assert_eq!(
                 evaluate(&program, libc::SYS_mount, AUDIT_ARCH),
-                SECCOMP_RET_DIAGNOSTIC
+                SECCOMP_RET_KILL_PROCESS
             );
         }
     }

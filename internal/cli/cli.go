@@ -134,6 +134,20 @@ func Execute() error {
 	}
 }
 
+// auditJSONPath returns the path from the BURNBOX_AUDIT_JSON environment variable,
+// validating that it is host-visible (not /tmp or /home).
+func auditJSONPath() (string, error) {
+	path := os.Getenv("BURNBOX_AUDIT_JSON")
+	if path == "" {
+		return "", fmt.Errorf("BURNBOX_AUDIT_JSON not set")
+	}
+	// Host-visible: must not be /tmp or /home
+	if strings.HasPrefix(path, "/tmp/") || strings.HasPrefix(path, "/home/") {
+		return "", fmt.Errorf("audit path must not be /tmp or /home")
+	}
+	return path, nil
+}
+
 // handleOpen processes the 'open' subcommand.
 // Usage: burnbox open <file-or-url> [--offline] [--ram <mb>] [--copy-in <host_path> ...]
 func handleOpen(args []string) error {
@@ -273,6 +287,17 @@ func handleOpen(args []string) error {
 	// Replace, never append: a duplicate DISPLAY makes getenv() return the
 	// host value and silently defeats the Xephyr display isolation.
 	coreCmd.Env = sanitizeCoreEnv(os.Environ(), display)
+
+	// Pass the audit JSON path to burnbox-core via the environment.
+	// The core will write an atomic JSON report to this path at session end.
+	auditJson := os.Getenv("BURNBOX_AUDIT_JSON")
+	if auditJson != "" {
+		// Host-visible: must not be /tmp or /home
+		if strings.HasPrefix(auditJson, "/tmp/") || strings.HasPrefix(auditJson, "/home/") {
+			return fmt.Errorf("audit path must not be /tmp or /home")
+		}
+		coreCmd.Env = append(coreCmd.Env, fmt.Sprintf("BURNBOX_AUDIT_JSON=%s", auditJson))
+	}
 
 	// Pass burnbox-core's stdout through to the terminal so the AGREEMENT.md
 	// JSON contract (the "started" and "wiped" lines) stays visible to the
