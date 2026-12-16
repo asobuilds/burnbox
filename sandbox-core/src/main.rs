@@ -1273,8 +1273,8 @@ fn main() {
             "x11_bind_ok": false,
             "seccomp_active": true,
             "seccomp_strict": session.seccomp_strict,
-            "landlock_abi": 0,
-            "landlock_active": false,
+            "landlock_abi": landlock::abi_version().unwrap_or(0),
+            "landlock_active": landlock::abi_version().is_some(),
             "scrub_zeroize_ok": true,
             "scrub_remove_ok": true,
         });
