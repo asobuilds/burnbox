@@ -59,7 +59,10 @@ fn interface_names(section: &str) -> Vec<String> {
 
 #[test]
 fn offline_network_is_loopback_only() {
-    let script = "echo IFACES_BEGIN >&2; cat /proc/net/dev >&2; echo IFACES_END >&2";
+    // The target shell reads /proc/net/dev itself (via redirection) rather than
+    // spawning `cat`: under Landlock's fallback the /proc/self grant covers the
+    // direct target process, not arbitrary children.
+    let script = "echo IFACES_BEGIN >&2; while IFS= read -r line; do echo \"$line\" >&2; done < /proc/net/dev; echo IFACES_END >&2";
     let output = support::run_with_timeout(
         support::core_command()
             .args([
@@ -92,6 +95,10 @@ fn offline_network_is_loopback_only() {
         .map(|(body, _)| body)
         .expect("target interface listing missing");
     let names = interface_names(section);
+    assert!(
+        names.iter().any(|name| name == "lo"),
+        "interface listing was empty or missing loopback (vacuous pass): {names:?}"
+    );
     assert!(
         names.iter().all(|name| name == "lo"),
         "offline sandbox exposed external interfaces: {names:?}"

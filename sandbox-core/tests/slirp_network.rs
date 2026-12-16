@@ -190,27 +190,24 @@ fn real_slirp_configures_tap_in_sandbox() {
         return;
     };
 
-    let dir = temp_dir("real");
-    let marker = dir.join("interfaces.txt");
-    let script = format!(
-        "#!/bin/sh\ngrep burnbox0 /proc/net/dev > \"{}\"\nip -o -4 addr show burnbox0 >> \"{}\" 2>/dev/null || true\n",
-        marker.display(),
-        marker.display()
-    );
+    // The target cannot write host files (Landlock allowlist), so it reports
+    // the interface snapshot on stderr, which the test captures below. The
+    // shell reads /proc/net/dev itself (the /proc/self grant covers the target
+    // process, not spawned children like grep).
+    let script = "while IFS= read -r line; do case \"$line\" in *burnbox0*) echo \"$line\";; esac; done < /proc/net/dev; ip -o -4 addr show burnbox0 2>/dev/null || true";
     let output = run_with_timeout(
         base_command()
             .env("BURNBOX_SLIRP4NETNS", &helper)
             .args(["--mode", "online", "--ram-mb", "64", "--target", "/bin/sh"])
-            .args(["--", "-c", &script])
+            .args(["--", "-c", script])
             .spawn()
             .expect("spawn burnbox-core"),
     );
     assert_eq!(output.status.code(), Some(0));
     assert_two_json_lines(&output);
-    let interfaces = fs::read_to_string(&marker).expect("interface snapshot");
+    let interfaces = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(interfaces.contains("burnbox0"), "tap missing: {interfaces}");
     assert!(interfaces.contains("10.0.2.100"), "tap unconfigured: {interfaces}");
-    let _ = fs::remove_dir_all(dir);
 }
 
 /// Regression: after uid/gid mapping the supervisor must be dumpable, else a

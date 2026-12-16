@@ -62,7 +62,8 @@ fn strict_seccomp_viewer_opens_tiny_file() {
         return;
     };
 
-    let temp = std::env::temp_dir().join(format!("burnbox-viewer-test-{}", std::process::id()));
+    // /var/tmp: the sandboxed viewer cannot access /tmp (Landlock allowlist).
+    let temp = std::path::Path::new("/var/tmp").join(format!("burnbox-viewer-test-{}", std::process::id()));
     std::fs::create_dir_all(&temp).expect("create temp dir");
     let document = temp.join("tiny.html");
     std::fs::write(
@@ -72,7 +73,6 @@ fn strict_seccomp_viewer_opens_tiny_file() {
     .expect("write tiny document");
     let screenshot = temp.join("screenshot.png");
     let _ = std::fs::remove_file(&screenshot);
-    let url = format!("file://{}", document.display());
 
     let shm_before: std::collections::BTreeSet<String> = std::fs::read_dir("/dev/shm")
         .expect("read /dev/shm")
@@ -87,13 +87,18 @@ fn strict_seccomp_viewer_opens_tiny_file() {
             "--ram-mb",
             "256",
             "--seccomp-strict",
-            "--target",
+            "--copy-in",
         ])
+        .arg(&document)
+        .arg("--target")
         .arg(&viewer)
         .arg("--")
         .args(["--headless", "--no-remote"])
         .arg(format!("--screenshot={}", screenshot.display()))
-        .arg(&url)
+        // The document is staged into the workspace (readable under Landlock);
+        // the bare basename is expanded to its workspace path (file:// for
+        // Firefox) by the core. The /var/tmp source itself stays unreadable.
+        .arg("tiny.html")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

@@ -34,6 +34,7 @@
 
 mod dns;
 mod fs_jail;
+mod landlock;
 mod network;
 mod seccomp;
 
@@ -1733,7 +1734,7 @@ fn run_sandbox(session: &Session) -> i32 {
     };
 
     let target_pid = match unsafe { fork() } {
-        Ok(ForkResult::Child) => exec_target(session, jail_active),
+        Ok(ForkResult::Child) => exec_target(session, jail_active, x11_mounted, proc_mounted),
         Ok(ForkResult::Parent { child }) => child,
         Err(error) => {
             eprintln!("burnbox-core: target fork failed: {error}");
@@ -1950,8 +1951,51 @@ where
     environment
 }
 
+/// Directories an explicit viewer artifact (`--screenshot <path>` for Firefox,
+/// `--screenshot=<path>` for Chromium) will be written to. Landlock grants
+/// these write-only so the PNG can reach the host without making unrelated
+/// files in the same directory readable.
+fn screenshot_output_dirs(args: &[String]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let candidate = if arg == "--screenshot" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--screenshot=")
+        };
+        let Some(path) = candidate else { continue };
+        let Some(parent) = Path::new(path).parent() else {
+            continue;
+        };
+        if !parent.is_absolute() || protected_output_dir(parent) {
+            continue;
+        }
+        let owned = parent.to_path_buf();
+        if !dirs.contains(&owned) {
+            dirs.push(owned);
+        }
+    }
+    dirs
+}
+
+/// Never grant write access to a location the home boundary is meant to protect
+/// (or to system trees), even if a caller passes one as a screenshot target.
+fn protected_output_dir(dir: &Path) -> bool {
+    if dir == Path::new("/") {
+        return true;
+    }
+    const PROTECTED: &[&str] = &[
+        "/home", "/root", "/etc", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib",
+        "/lib64", "/boot", "/run", "/tmp",
+    ];
+    PROTECTED
+        .iter()
+        .any(|root| dir == Path::new(root) || dir.starts_with(root))
+}
+
 /// Replace the grandchild process with the user's target executable.
-fn exec_target(session: &Session, jail_active: bool) -> ! {
+fn exec_target(session: &Session, jail_active: bool, x11_mounted: bool, proc_mounted: bool) -> ! {
     // AGREEMENT.md reserves stdout for exactly two JSON status lines. The
     // target may print freely, so its stdout is redirected onto stderr (fd 1
     // -> fd 2) before exec; diagnostics stay visible and stdout stays clean.
@@ -2017,6 +2061,28 @@ fn exec_target(session: &Session, jail_active: bool) -> ! {
                 process::exit(EXIT_RUNTIME);
             }
         }
+    }
+
+    // Landlock filesystem boundary (defense-in-depth, before seccomp/exec).
+    // Unavailable or denied Landlock is only a warning: namespaces and seccomp
+    // isolation still apply.
+    let writable_dirs = screenshot_output_dirs(&session.target_args);
+    let landlock_config = landlock::Config {
+        workspace,
+        target: Path::new(&session.target),
+        x11_dir: x11_mounted.then(|| Path::new("/tmp/.X11-unix")),
+        online: session.mode == "online",
+        proc_mounted,
+        writable_dirs: &writable_dirs,
+    };
+    match landlock::apply(&landlock_config) {
+        landlock::Status::Active(abi) => eprintln!("burnbox-core: landlock: ABI {abi} active"),
+        landlock::Status::Unsupported(reason) => eprintln!(
+            "burnbox-core: warning: landlock unavailable ({reason}); continuing with namespace/seccomp isolation"
+        ),
+        landlock::Status::Failed(reason) => eprintln!(
+            "burnbox-core: warning: landlock could not be applied ({reason}); continuing with namespace/seccomp isolation"
+        ),
     }
 
     // Namespace/mount setup is complete; lock the target down before exec.
@@ -2704,5 +2770,48 @@ mod tests {
         assert!(!root.join("plain.txt").exists());
         assert!(!nested.join("nested.bin").exists());
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn screenshot_dirs_accept_firefox_and_chromium_forms() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            screenshot_output_dirs(&args(&["--screenshot", "/var/tmp/a.png", "url"])),
+            vec![PathBuf::from("/var/tmp")]
+        );
+        assert_eq!(
+            screenshot_output_dirs(&args(&["--screenshot=/var/tmp/b.png", "url"])),
+            vec![PathBuf::from("/var/tmp")]
+        );
+        // Both forms, one dir: deduplicated.
+        assert_eq!(
+            screenshot_output_dirs(&args(&[
+                "--screenshot",
+                "/var/tmp/a.png",
+                "--screenshot=/var/tmp/b.png",
+            ])),
+            vec![PathBuf::from("/var/tmp")]
+        );
+        assert!(screenshot_output_dirs(&args(&["url"])).is_empty());
+    }
+
+    #[test]
+    fn screenshot_dirs_never_unlock_protected_trees() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for path in [
+            "/home/asobuild/shot.png",
+            "/root/shot.png",
+            "/etc/shot.png",
+            "/sys/shot.png",
+            "/usr/shot.png",
+            "/run/user/1000/shot.png",
+            "/tmp/shot.png",
+            "/shot.png",
+        ] {
+            assert!(
+                screenshot_output_dirs(&args(&["--screenshot", path])).is_empty(),
+                "protected output dir allowed for {path}"
+            );
+        }
     }
 }
